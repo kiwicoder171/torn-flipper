@@ -7,11 +7,12 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from analyzer import evaluate_flip_listings
+from analyzer import evaluate_bazaar_listings, evaluate_flip_listings
 from item_catalog import ItemCatalog, TornItem, parse_torn_items_payload
 from key_pool import KeyPool, SAFE_MAX_RPM, SAFE_MIN_RPM
 from torn_api import TornApiException
 from watcher import FlipWatcher
+from weav3r import Weav3rItemSummary
 
 
 def test_key_pool_clamps_rpm_and_toggles(tmp_path):
@@ -93,7 +94,6 @@ def test_item_catalog_parse_search_and_find(tmp_path):
         matches = await cat.search_items("xan")
         assert [m.item_id for m in matches] == [206]
 
-        # Untradable items are excluded from autocomplete search
         untradable = await cat.search_items("Untradable")
         assert untradable == []
 
@@ -121,12 +121,14 @@ def test_evaluate_flip_listings_bazaar_vs_imarket_and_mug_risk():
         market_value=840000,
         market_payload=payload,
         min_profit_pct=3.0,
+        bazaar_floor=815000,
     )
     assert [d.listed_price for d in deals] == [750000, 810000]
 
     mug_deal = deals[0]
     assert mug_deal.is_high_mug_risk is True
     assert mug_deal.mug_risk_reason is not None
+    assert mug_deal.bazaar_floor == 815000
     assert mug_deal.bazaar_profit_per_unit == 840000 - 750000
     assert mug_deal.imarket_fee_per_unit == int(840000 * 0.05)
     assert mug_deal.imarket_profit_per_unit == (840000 - 42000) - 750000
@@ -135,16 +137,81 @@ def test_evaluate_flip_listings_bazaar_vs_imarket_and_mug_risk():
     assert safe_deal.is_high_mug_risk is False
     assert safe_deal.bazaar_profit_per_unit == 30000
     assert safe_deal.bazaar_total_profit == 300000
-    # At 810k buy vs 840k MV, 5% Item Market fee (42k) makes Item Market resale -12k/ea while Bazaar is +30k/ea
     assert safe_deal.imarket_profit_per_unit == -12000
+
+
+def test_crash_guard_anchors_to_live_median_during_market_drop():
+    # Torn MV is stale at $100,000, but live market crashed to ~$70,000
+    payload = {
+        "itemmarket": {
+            "item": {"name": "Crashed Flower", "average_price": 100000},
+            "listings": [
+                {"price": 69500, "amount": 10},  # Only 0.7% below live median (70k) -> should NOT alert
+                {"price": 70000, "amount": 20},
+                {"price": 70000, "amount": 15},
+                {"price": 71000, "amount": 10},
+                {"price": 72000, "amount": 10},
+            ],
+        }
+    }
+    deals = evaluate_flip_listings(
+        item_id=999,
+        item_name="Crashed Flower",
+        market_value=100000,
+        market_payload=payload,
+        min_profit_pct=3.0,
+        crash_guard=True,
+    )
+    assert deals == []
+
+    # A genuine dip below the crashed 70k median (e.g. 65k = -7.1%) SHOULD alert with crash warning
+    payload["itemmarket"]["listings"].insert(0, {"price": 65000, "amount": 10})
+    deals2 = evaluate_flip_listings(
+        item_id=999,
+        item_name="Crashed Flower",
+        market_value=100000,
+        market_payload=payload,
+        min_profit_pct=3.0,
+        crash_guard=True,
+    )
+    assert len(deals2) == 1
+    assert deals2[0].listed_price == 65000
+    assert deals2[0].reference_price == 70000
+    assert deals2[0].price_divergence_warning is not None
+
+
+def test_evaluate_bazaar_listings_from_weav3r():
+    weav3r_payload = {
+        "item_id": 206,
+        "item_name": "Xanax",
+        "market_price": 840000,
+        "listings": [
+            {"player_id": 12345, "player_name": "CheapSeller", "quantity": 10, "price": 800000},
+            {"player_id": 67890, "player_name": "NormalSeller", "quantity": 20, "price": 835000},
+        ],
+    }
+    deals = evaluate_bazaar_listings(
+        item_id=206,
+        item_name="Xanax",
+        market_value=840000,
+        weav3r_payload=weav3r_payload,
+        min_profit_pct=3.0,
+    )
+    assert len(deals) == 1
+    d = deals[0]
+    assert d.origin == "bazaar"
+    assert d.seller_id == 12345
+    assert d.seller_name == "CheapSeller"
+    assert d.market_url == "https://www.torn.com/bazaar.php?userId=12345"
+    assert d.bazaar_total_profit == 400000
 
 
 def test_evaluate_flip_listings_custom_max_price_and_min_profit():
     payload = {
         "itemmarket": {
             "listings": [
-                {"price": 50000, "amount": 1},  # Total profit 3k -> filtered by min_profit=10k
-                {"price": 50000, "amount": 5},  # Total profit 15k -> passes
+                {"price": 50000, "amount": 1},
+                {"price": 50000, "amount": 5},
             ]
         }
     }
@@ -176,14 +243,40 @@ class FakeTornApi:
         return self.payload
 
 
-def test_watcher_scan_once_deduplicates_and_notifies():
+class FakeWeav3r:
+    def __init__(self, summary: Weav3rItemSummary, bz_payload=None):
+        self.summary = summary
+        self.bz_payload = bz_payload
+
+    async def get_all_summaries(self, force: bool = False):
+        return {self.summary.item_id: self.summary}
+
+    async def fetch_bazaar_listings(self, item_id: int):
+        return self.bz_payload
+
+
+def test_watcher_scan_once_with_weav3r_bazaar_and_dedup():
     async def run():
         pool = KeyPool()
         pool.set_key(1, "Alice", 11, "KEY_1", max_rpm=35)
         cat = ItemCatalog()
         cat.seed_items([TornItem(item_id=206, name="Xanax", market_value=840000)])
 
-        payload = {"itemmarket": {"listings": [{"price": 800000, "amount": 5}]}}
+        im_payload = {"itemmarket": {"listings": [{"price": 800000, "amount": 5}]}}
+        bz_payload = {
+            "item_id": 206,
+            "item_name": "Xanax",
+            "market_price": 840000,
+            "listings": [
+                {"player_id": 555, "player_name": "BazaarKing", "quantity": 10, "price": 795000},
+                {"player_id": 556, "player_name": "Normal1", "quantity": 10, "price": 835000},
+                {"player_id": 557, "player_name": "Normal2", "quantity": 10, "price": 838000},
+            ],
+        }
+        weav3r = FakeWeav3r(
+            Weav3rItemSummary(206, "Xanax", lowest_price=795000, bazaar_average=830000, market_price=840000),
+            bz_payload=bz_payload,
+        )
         deals_sent = []
 
         async def on_deal(deal):
@@ -192,21 +285,66 @@ def test_watcher_scan_once_deduplicates_and_notifies():
         watcher = FlipWatcher(
             key_pool=pool,
             catalog=cat,
-            torn_api=FakeTornApi(payload=payload),
+            torn_api=FakeTornApi(payload=im_payload),
+            weav3r=weav3r,
             on_deal=on_deal,
         )
+        watcher.update_config(scan_bazaars=True)
         watcher.add_item(206, "Xanax", min_profit_pct=3.0)
 
         first = await watcher.scan_once()
-        assert len(first) == 1
-        assert len(deals_sent) == 1
-        assert deals_sent[0].bazaar_profit_per_unit == 40000
+        assert len(first) == 2
+        assert {d.origin for d in first} == {"itemmarket", "bazaar"}
+        assert watcher.deals_found_count == 2
+        assert watcher.scans_completed == 1
 
         second = await watcher.scan_once()
         assert len(second) == 0
-        assert len(deals_sent) == 1
 
     asyncio.run(run())
+
+
+def test_watcher_subscriber_filters_routing_and_legacy_migration(tmp_path):
+    state_file = tmp_path / "flip_state.json"
+    # Simulate legacy list-based subscribers format
+    state_file.write_text(json.dumps({"subscribers": [100, 200], "alert_channel_id": 1111}), encoding="utf-8")
+
+    watcher = FlipWatcher(
+        key_pool=KeyPool(),
+        catalog=ItemCatalog(),
+        torn_api=FakeTornApi(),
+        storage_path=state_file,
+    )
+    assert watcher.subscribers == {100: 0, 200: 0}
+
+    # User 200 sets a $300k min profit filter
+    watcher.set_subscriber(200, True, min_profit=300000)
+    watcher.update_config(high_value_channel_id=9999, high_value_threshold=500000, admin_role_id=777)
+    watcher.record_snag()
+
+    small_deal = evaluate_flip_listings(
+        206, "Xanax", 840000, {"itemmarket": {"listings": [{"price": 800000, "amount": 2}]}}
+    )[0]  # $80k total profit
+    big_deal = evaluate_flip_listings(
+        206, "Xanax", 840000, {"itemmarket": {"listings": [{"price": 800000, "amount": 15}]}}
+    )[0]  # $600k total profit
+
+    assert watcher.matching_subscribers(small_deal) == [100]
+    assert watcher.matching_subscribers(big_deal) == [100, 200]
+    assert watcher.resolve_channel_id(small_deal) == 1111
+    assert watcher.resolve_channel_id(big_deal) == 9999
+
+    # Reload from disk and verify config + stats persisted
+    reloaded = FlipWatcher(
+        key_pool=KeyPool(),
+        catalog=ItemCatalog(),
+        torn_api=FakeTornApi(),
+        storage_path=state_file,
+    )
+    assert reloaded.admin_role_id == 777
+    assert reloaded.high_value_channel_id == 9999
+    assert reloaded.deals_snagged_count == 1
+    assert reloaded.subscribers == {100: 0, 200: 300000}
 
 
 def test_watcher_auto_pauses_invalid_key_and_notifies():
@@ -239,6 +377,8 @@ def test_watcher_auto_pauses_invalid_key_and_notifies():
 def test_presets_json_valid():
     presets_path = Path(__file__).resolve().parents[1] / "presets.json"
     data = json.loads(presets_path.read_text(encoding="utf-8"))
-    assert set(data.keys()) == {"tier_1", "tier_2", "tier_3"}
+    assert set(data.keys()) == {"tier_1", "tier_2", "tier_3", "drugs_boosters", "war_meds"}
+    assert len(data["drugs_boosters"]) == 14
+    assert len(data["war_meds"]) == 11
     total = sum(len(v) for v in data.values())
-    assert total == 21
+    assert total == 46

@@ -6,10 +6,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
-from analyzer import FlipDeal, evaluate_flip_listings
+from analyzer import FlipDeal, evaluate_bazaar_listings, evaluate_flip_listings
 from item_catalog import ItemCatalog
 from key_pool import KeyPool
 from torn_api import TornApiClient, TornApiException
+from weav3r import Weav3rClient
 
 logger = logging.getLogger("TornFlipper.Watcher")
 
@@ -68,8 +69,8 @@ class TTLCache:
 
 class FlipWatcher:
     """
-    Background market watcher coordinating KeyPool, ItemCatalog, and TornApiClient
-    to spot 0%-tax Bazaar flip deals on the Torn Item Market.
+    Background market watcher coordinating KeyPool, ItemCatalog, TornApiClient,
+    and optional Weav3rClient to spot 0%-tax Bazaar flip deals.
     """
 
     def __init__(
@@ -77,6 +78,7 @@ class FlipWatcher:
         key_pool: KeyPool,
         catalog: ItemCatalog,
         torn_api: TornApiClient,
+        weav3r: Optional[Weav3rClient] = None,
         storage_path: Optional[Path] = None,
         scan_interval: float = 3.0,
         dedup_ttl: float = 120.0,
@@ -86,6 +88,7 @@ class FlipWatcher:
         self.key_pool = key_pool
         self.catalog = catalog
         self.torn_api = torn_api
+        self.weav3r = weav3r
         self.storage_path = storage_path
         self.scan_interval = scan_interval
         self.dedup_cache = TTLCache(ttl_seconds=dedup_ttl)
@@ -94,8 +97,20 @@ class FlipWatcher:
 
         self.watching: bool = False
         self.alert_channel_id: Optional[int] = None
+        self.high_value_channel_id: Optional[int] = None
+        self.high_value_threshold: int = 500_000
+        self.admin_role_id: Optional[int] = None
+        self.scan_bazaars: bool = False
+
         self.watched_items: dict[int, WatchedItem] = {}
-        self.subscribers: set[int] = set()
+        # Maps discord_id -> personal minimum total Bazaar profit ($) for @mention pings
+        self.subscribers: dict[int, int] = {}
+
+        # Faction stats
+        self.scans_completed: int = 0
+        self.deals_found_count: int = 0
+        self.deals_snagged_count: int = 0
+
         self._task: Optional[asyncio.Task] = None
         self._stop_event = asyncio.Event()
 
@@ -134,11 +149,60 @@ class FlipWatcher:
         self._save()
         return count
 
-    def set_subscriber(self, discord_id: int, enabled: bool) -> None:
+    def set_subscriber(self, discord_id: int, enabled: bool, min_profit: Optional[int] = None) -> None:
         if enabled:
-            self.subscribers.add(discord_id)
+            existing = self.subscribers.get(discord_id, 0)
+            self.subscribers[discord_id] = max(0, min_profit) if min_profit is not None else existing
         else:
-            self.subscribers.discard(discord_id)
+            self.subscribers.pop(discord_id, None)
+        self._save()
+
+    def matching_subscribers(self, deal: FlipDeal) -> list[int]:
+        """Return sorted Discord IDs of subscribers whose personal min_profit filter matches this deal."""
+        return sorted(
+            uid
+            for uid, threshold in self.subscribers.items()
+            if deal.bazaar_total_profit >= threshold
+        )
+
+    def resolve_channel_id(self, deal: FlipDeal) -> Optional[int]:
+        """Route high-value deals to high_value_channel_id when configured, else alert_channel_id."""
+        if (
+            self.high_value_channel_id
+            and deal.bazaar_total_profit >= self.high_value_threshold
+        ):
+            return self.high_value_channel_id
+        return self.alert_channel_id
+
+    def update_config(
+        self,
+        admin_role_id: Optional[int] = None,
+        clear_admin_role: bool = False,
+        high_value_channel_id: Optional[int] = None,
+        clear_high_value_channel: bool = False,
+        high_value_threshold: Optional[int] = None,
+        scan_bazaars: Optional[bool] = None,
+    ) -> None:
+        if clear_admin_role:
+            self.admin_role_id = None
+        elif admin_role_id is not None:
+            self.admin_role_id = admin_role_id
+
+        if clear_high_value_channel:
+            self.high_value_channel_id = None
+        elif high_value_channel_id is not None:
+            self.high_value_channel_id = high_value_channel_id
+
+        if high_value_threshold is not None:
+            self.high_value_threshold = max(0, int(high_value_threshold))
+
+        if scan_bazaars is not None:
+            self.scan_bazaars = bool(scan_bazaars)
+
+        self._save()
+
+    def record_snag(self) -> None:
+        self.deals_snagged_count += 1
         self._save()
 
     def start(self, channel_id: int) -> None:
@@ -161,16 +225,18 @@ class FlipWatcher:
         if self.key_pool.active_count() == 0:
             return []
 
+        weav3r_summaries = await self.weav3r.get_all_summaries() if self.weav3r else {}
         found_deals: list[FlipDeal] = []
+
         for w_item in list(self.watched_items.values()):
             if not self.watching and self._stop_event.is_set():
                 break
 
             cat_item = await self.catalog.get_item(w_item.item_id)
             market_value = cat_item.market_value if cat_item else 0
-            if market_value <= 0 and w_item.max_price is None:
-                # Still fetch market payload if we might get average_price from v2 itemmarket
-                pass
+            resolved_name = cat_item.name if cat_item else w_item.item_name
+            w_summary = weav3r_summaries.get(w_item.item_id)
+            bazaar_floor = w_summary.lowest_price if w_summary else None
 
             key_entry = await self.key_pool.acquire_next_key()
             if not key_entry:
@@ -188,23 +254,52 @@ class FlipWatcher:
                 logger.warning("Market fetch failed for item %s: %s", w_item.item_id, exc)
                 continue
 
+            self.scans_completed += 1
             deals = evaluate_flip_listings(
                 item_id=w_item.item_id,
-                item_name=cat_item.name if cat_item else w_item.item_name,
+                item_name=resolved_name,
                 market_value=market_value,
                 market_payload=payload,
                 min_profit_pct=w_item.min_profit_pct,
                 max_price=w_item.max_price,
                 min_profit=w_item.min_profit,
+                bazaar_floor=bazaar_floor,
             )
+
+            # Optional zero-quota live Bazaar sniping via Weav3r
+            if self.scan_bazaars and self.weav3r and bazaar_floor:
+                target_est = (
+                    w_item.max_price
+                    if (w_item.max_price and w_item.max_price > 0)
+                    else int(market_value * (1.0 - w_item.min_profit_pct / 100.0))
+                )
+                if target_est > 0 and bazaar_floor <= target_est:
+                    bz_payload = await self.weav3r.fetch_bazaar_listings(w_item.item_id)
+                    if bz_payload:
+                        deals.extend(
+                            evaluate_bazaar_listings(
+                                item_id=w_item.item_id,
+                                item_name=resolved_name,
+                                market_value=market_value,
+                                weav3r_payload=bz_payload,
+                                min_profit_pct=w_item.min_profit_pct,
+                                max_price=w_item.max_price,
+                                min_profit=w_item.min_profit,
+                            )
+                        )
+
             for deal in deals:
-                dedup_key = f"{deal.item_id}:{deal.listed_price}:{deal.amount}"
+                dedup_key = f"{deal.origin}:{deal.item_id}:{deal.seller_id or 0}:{deal.listed_price}:{deal.amount}"
                 if self.dedup_cache.seen_recently(dedup_key):
                     continue
                 self.dedup_cache.mark(dedup_key)
                 found_deals.append(deal)
+                self.deals_found_count += 1
                 if self.on_deal:
                     await self.on_deal(deal)
+
+        if found_deals:
+            self._save()
 
         return found_deals
 
@@ -228,8 +323,21 @@ class FlipWatcher:
         try:
             raw = json.loads(self.storage_path.read_text(encoding="utf-8"))
             self.alert_channel_id = raw.get("alert_channel_id")
+            self.high_value_channel_id = raw.get("high_value_channel_id")
+            self.high_value_threshold = int(raw.get("high_value_threshold", 500_000))
+            self.admin_role_id = raw.get("admin_role_id")
+            self.scan_bazaars = bool(raw.get("scan_bazaars", False))
             self.watching = bool(raw.get("watching", False))
-            self.subscribers = {int(uid) for uid in raw.get("subscribers", [])}
+            self.scans_completed = int(raw.get("scans_completed", 0))
+            self.deals_found_count = int(raw.get("deals_found_count", 0))
+            self.deals_snagged_count = int(raw.get("deals_snagged_count", 0))
+
+            raw_subs = raw.get("subscribers", {})
+            if isinstance(raw_subs, list):
+                self.subscribers = {int(uid): 0 for uid in raw_subs}
+            elif isinstance(raw_subs, dict):
+                self.subscribers = {int(k): int(v) for k, v in raw_subs.items()}
+
             for item in raw.get("watched_items", []):
                 wi = WatchedItem.from_dict(item)
                 self.watched_items[wi.item_id] = wi
@@ -242,8 +350,15 @@ class FlipWatcher:
         self.storage_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "alert_channel_id": self.alert_channel_id,
+            "high_value_channel_id": self.high_value_channel_id,
+            "high_value_threshold": self.high_value_threshold,
+            "admin_role_id": self.admin_role_id,
+            "scan_bazaars": self.scan_bazaars,
             "watching": self.watching,
-            "subscribers": sorted(self.subscribers),
+            "scans_completed": self.scans_completed,
+            "deals_found_count": self.deals_found_count,
+            "deals_snagged_count": self.deals_snagged_count,
+            "subscribers": {str(k): v for k, v in sorted(self.subscribers.items())},
             "watched_items": [wi.to_dict() for wi in self.watched_items.values()],
         }
         self.storage_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")

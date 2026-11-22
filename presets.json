@@ -25,5 +25,34 @@
   "tier_3": [
     {"id": 264, "name": "Orchid", "min_profit_pct": 8.0, "min_profit": 5000},
     {"id": 260, "name": "Dahlia", "min_profit_pct": 8.0, "min_profit": 5000}
+  ],
+  "drugs_boosters": [
+    {"id": 206, "name": "Xanax", "min_profit_pct": 2.5, "min_profit": 25000},
+    {"id": 366, "name": "Erotic DVD", "min_profit_pct": 2.5, "min_profit": 75000},
+    {"id": 367, "name": "Feathery Hotel Coupon", "min_profit_pct": 2.0, "min_profit": 150000},
+    {"id": 197, "name": "Ecstasy", "min_profit_pct": 4.0, "min_profit": 10000},
+    {"id": 283, "name": "Donator Pack", "min_profit_pct": 2.0, "min_profit": 250000},
+    {"id": 396, "name": "Business Class Ticket", "min_profit_pct": 2.5, "min_profit": 100000},
+    {"id": 985, "name": "Can of Goose Juice", "min_profit_pct": 3.0, "min_profit": 15000},
+    {"id": 986, "name": "Can of Damp Valley", "min_profit_pct": 3.0, "min_profit": 20000},
+    {"id": 987, "name": "Can of Crocozade", "min_profit_pct": 3.0, "min_profit": 25000},
+    {"id": 553, "name": "Can of Santa Shooters", "min_profit_pct": 3.0, "min_profit": 35000},
+    {"id": 530, "name": "Can of Munster", "min_profit_pct": 3.0, "min_profit": 35000},
+    {"id": 532, "name": "Can of Red Cow", "min_profit_pct": 3.0, "min_profit": 50000},
+    {"id": 554, "name": "Can of Rockstar Rudolph", "min_profit_pct": 3.0, "min_profit": 50000},
+    {"id": 555, "name": "Can of X-MASS", "min_profit_pct": 2.5, "min_profit": 75000}
+  ],
+  "war_meds": [
+    {"id": 66, "name": "Morphine", "min_profit_pct": 4.0, "min_profit": 10000},
+    {"id": 67, "name": "First Aid Kit", "min_profit_pct": 4.0, "min_profit": 10000},
+    {"id": 68, "name": "Small First Aid Kit", "min_profit_pct": 5.0, "min_profit": 5000},
+    {"id": 731, "name": "Empty Blood Bag", "min_profit_pct": 4.0, "min_profit": 10000},
+    {"id": 732, "name": "Blood Bag : A+", "min_profit_pct": 4.0, "min_profit": 10000},
+    {"id": 738, "name": "Blood Bag : O+", "min_profit_pct": 4.0, "min_profit": 10000},
+    {"id": 226, "name": "Smoke Grenade", "min_profit_pct": 4.0, "min_profit": 15000},
+    {"id": 222, "name": "Flash Grenade", "min_profit_pct": 4.0, "min_profit": 10000},
+    {"id": 256, "name": "Tear Gas", "min_profit_pct": 4.0, "min_profit": 15000},
+    {"id": 392, "name": "Pepper Spray", "min_profit_pct": 6.0, "min_profit": 5000},
+    {"id": 242, "name": "HEG", "min_profit_pct": 5.0, "min_profit": 10000}
   ]
 }

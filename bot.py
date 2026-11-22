@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import urllib.parse
 from pathlib import Path
 from typing import Optional
 
@@ -8,11 +9,12 @@ import discord
 from discord import app_commands
 from dotenv import load_dotenv
 
-from analyzer import FlipDeal
+from analyzer import FlipDeal, ITEM_MARKET_FEE_RATE
 from item_catalog import ItemCatalog
 from key_pool import KeyPool, SAFE_DEFAULT_MAX_RPM, SAFE_MAX_RPM, SAFE_MIN_RPM
-from torn_api import TornApiClient
+from torn_api import TornApiClient, TornApiException
 from watcher import FlipWatcher
+from weav3r import Weav3rClient
 
 load_dotenv()
 
@@ -36,6 +38,69 @@ def load_presets(presets_path: Path = PRESETS_PATH) -> dict[str, list[dict]]:
     return json.loads(presets_path.read_text(encoding="utf-8"))
 
 
+class DealActionView(discord.ui.View):
+    """Persistent interactive buttons on deal alerts so faction members can mark listings snagged or gone."""
+
+    def __init__(self, watcher: FlipWatcher) -> None:
+        super().__init__(timeout=None)
+        self.watcher = watcher
+
+    def _disable_all(self) -> None:
+        for child in self.children:
+            if isinstance(child, discord.ui.Button):
+                child.disabled = True
+
+    @discord.ui.button(
+        label="Snagged",
+        emoji="✅",
+        style=discord.ButtonStyle.success,
+        custom_id="tf_deal_snagged",
+    )
+    async def snagged_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        self.watcher.record_snag()
+        self._disable_all()
+        embed = interaction.message.embeds[0] if interaction.message and interaction.message.embeds else None
+        if embed:
+            embed.color = discord.Color.light_grey()
+            embed.add_field(name="Status", value=f"✅ Snagged by {interaction.user.mention}", inline=False)
+            await interaction.response.edit_message(embed=embed, view=self)
+        else:
+            await interaction.response.edit_message(view=self)
+
+    @discord.ui.button(
+        label="Gone",
+        emoji="❌",
+        style=discord.ButtonStyle.secondary,
+        custom_id="tf_deal_gone",
+    )
+    async def gone_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        self._disable_all()
+        embed = interaction.message.embeds[0] if interaction.message and interaction.message.embeds else None
+        if embed:
+            embed.color = discord.Color.dark_grey()
+            embed.add_field(name="Status", value=f"❌ Marked gone by {interaction.user.mention}", inline=False)
+            await interaction.response.edit_message(embed=embed, view=self)
+        else:
+            await interaction.response.edit_message(view=self)
+
+
+def is_officer_authorized(interaction: discord.Interaction, admin_role_id: Optional[int]) -> bool:
+    """Allow everyone if no admin_role_id is set; otherwise require that role or Manage Server/Admin."""
+    if not admin_role_id:
+        return True
+    member = interaction.user
+    if not isinstance(member, discord.Member):
+        return False
+    perms = member.guild_permissions
+    if perms.administrator or perms.manage_guild:
+        return True
+    return any(role.id == admin_role_id for role in member.roles)
+
+
 class TornFlipperBot(discord.Client):
     def __init__(self) -> None:
         intents = discord.Intents.default()
@@ -43,6 +108,7 @@ class TornFlipperBot(discord.Client):
         self.tree = app_commands.CommandTree(self)
         self.key_pool = KeyPool(storage_path=DATA_DIR / "keys.json")
         self.torn_api = TornApiClient()
+        self.weav3r = Weav3rClient()
         self.catalog = ItemCatalog(
             torn_api=self.torn_api,
             key_pool=self.key_pool,
@@ -52,6 +118,7 @@ class TornFlipperBot(discord.Client):
             key_pool=self.key_pool,
             catalog=self.catalog,
             torn_api=self.torn_api,
+            weav3r=self.weav3r,
             storage_path=DATA_DIR / "flip_state.json",
             scan_interval=SCAN_INTERVAL,
             on_deal=self.handle_deal,
@@ -59,6 +126,7 @@ class TornFlipperBot(discord.Client):
         )
 
     async def setup_hook(self) -> None:
+        self.add_view(DealActionView(self.watcher))
         synced = await self.tree.sync()
         logger.info("Synced %d global command(s): %s", len(synced), [c.name for c in synced])
         if self.key_pool.active_count() > 0 and self.catalog.is_stale():
@@ -68,25 +136,32 @@ class TornFlipperBot(discord.Client):
 
     async def close(self) -> None:
         self.watcher.stop()
+        await self.weav3r.close()
         await self.torn_api.close()
         await super().close()
 
     async def handle_deal(self, deal: FlipDeal) -> None:
-        channel_id = self.watcher.alert_channel_id
+        channel_id = self.watcher.resolve_channel_id(deal)
         if not channel_id:
             return
         channel = self.get_channel(channel_id) or await self.fetch_channel(channel_id)
         if not isinstance(channel, discord.abc.Messageable):
             return
 
-        pings = " ".join(f"<@{uid}>" for uid in sorted(self.watcher.subscribers))
-        color = discord.Color.orange() if deal.is_high_mug_risk else discord.Color.green()
+        matched_ids = self.watcher.matching_subscribers(deal)
+        pings = " ".join(f"<@{uid}>" for uid in matched_ids)
+        color = discord.Color.orange() if deal.is_high_mug_risk else (
+            discord.Color.teal() if deal.origin == "bazaar" else discord.Color.green()
+        )
 
         bazaar_sign = "+" if deal.bazaar_profit_per_unit >= 0 else "-"
         imarket_sign = "+" if deal.imarket_profit_per_unit >= 0 else "-"
+        origin_tag = (
+            f"🏪 Bazaar ({deal.seller_name})" if deal.origin == "bazaar" else "💰 Item Market"
+        )
 
         embed = discord.Embed(
-            title=f"💰 Flip Deal: {deal.item_name} (x{deal.amount:,})",
+            title=f"{origin_tag}: {deal.item_name} (x{deal.amount:,})",
             url=deal.market_url,
             color=color,
         )
@@ -121,11 +196,25 @@ class TornFlipperBot(discord.Client):
             ),
             inline=True,
         )
+        if deal.bazaar_floor:
+            embed.add_field(
+                name="Live Bazaar Floor",
+                value=f"${deal.bazaar_floor:,}",
+                inline=True,
+            )
+        if deal.price_divergence_warning:
+            embed.add_field(
+                name="📉 Crash Guard Active",
+                value=deal.price_divergence_warning,
+                inline=False,
+            )
         if deal.is_high_mug_risk and deal.mug_risk_reason:
             embed.add_field(name="⚠️ Mug Risk", value=deal.mug_risk_reason, inline=False)
-        embed.set_footer(text="Click title to open Torn Item Market • Manual buy only")
 
-        await channel.send(content=pings or None, embed=embed)
+        link_hint = "Click title to open Seller Bazaar" if deal.origin == "bazaar" else "Click title to open Torn Item Market"
+        embed.set_footer(text=f"{link_hint} • Manual buy only")
+
+        await channel.send(content=pings or None, embed=embed, view=DealActionView(self.watcher))
 
     async def handle_notice(self, message: str) -> None:
         channel_id = self.watcher.alert_channel_id
@@ -144,15 +233,15 @@ async def help_command(interaction: discord.Interaction) -> None:
     embed = discord.Embed(
         title="💎 TornFlipper — Command Guide",
         description=(
-            "Watches Torn's Item Market for underpriced listings across **all Torn items** "
+            "Watches Torn's Item Market (and optionally live Bazaars via Weav3r) across **all Torn items** "
             "and pings subscribed faction members for **0%-tax Bazaar flipping**."
         ),
         color=discord.Color.blurple(),
     )
     embed.add_field(
-        name="🔑 API Key Pool (Private / Ephemeral)",
+        name="🔑 API Key Pool (Private / Ephemeral — Public Only)",
         value=(
-            "`/setkey <api_key> [max_rpm]` — Save & activate your Torn API key (default 35 req/min, max 50)\n"
+            "`/setkey <api_key> [max_rpm]` — Save & activate your Public Torn API key (default 35 req/min, max 50)\n"
             "`/stopkey` — Immediately pause your key from being used\n"
             "`/startkey` — Re-activate your paused key\n"
             "`/removekey` — Delete your key from the bot"
@@ -160,34 +249,35 @@ async def help_command(interaction: discord.Interaction) -> None:
         inline=False,
     )
     embed.add_field(
-        name="📦 Watched Items",
+        name="📦 Items & Instant Price Check",
         value=(
+            "`/price <item>` — Live Item Market + Weav3r Bazaar floor + break-even flip math\n"
             "`/item add <item> [min_profit_pct] [max_price] [min_profit]` — Watch any Torn item\n"
             "`/item remove <item>` — Remove an item from the watch list\n"
-            "`/item clear` — Clear all watched items\n"
+            "`/item clear` — Clear all watched items (officer-gated if configured)\n"
             "`/item list` — View watched items, market values & target buy ceilings"
         ),
         inline=False,
     )
     embed.add_field(
-        name="📡 Watcher, Presets & Pings",
+        name="📡 Watcher, Presets, Routing & Pings",
         value=(
-            "`/watch start` — Start watching in this channel using active pool keys\n"
-            "`/watch stop` — Pause the market watcher\n"
-            "`/watch status` — View watcher state, active/paused keys, and RPM usage\n"
-            "`/watch preset <tier>` — Load starter high-liquidity presets (`tier_1`, `tier_2`, `tier_3`, `all`)\n"
+            "`/watch start` / `/watch stop` / `/watch status` — Control & inspect the watcher\n"
+            "`/watch preset <tier>` — Load presets (`tier_1`, `tier_2`, `tier_3`, `drugs_boosters`, `war_meds`, `all`)\n"
+            "`/watch stats` — Key-pool contributor leaderboard & faction deal stats\n"
+            "`/watch config` — Set officer role lock, high-value channel routing, and Bazaar sniping\n"
             "`/catalog refresh` — Refresh Torn's item catalog & market values\n"
-            "`/notify <True|False>` — Opt in/out of `@mention` pings on deal alerts"
+            "`/notify <True|False> [min_profit]` — Toggle pings & optional personal min-profit filter"
         ),
         inline=False,
     )
-    embed.set_footer(text="Rate-limit safe: per-key cap ≤ 50 req/min • Load-balanced across active keys • Manual buy only")
+    embed.set_footer(text="Rate-limit safe: per-key cap ≤ 50 req/min • Public API key only • Manual buy only")
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
-@bot.tree.command(name="setkey", description="Register your Torn API key (private) with safe rate limiting.")
+@bot.tree.command(name="setkey", description="Register your Public Torn API key (private) with safe rate limiting.")
 @app_commands.describe(
-    api_key="Your Torn Public API key",
+    api_key="Your Public-only Torn API key",
     max_rpm=f"Max requests/min for your key ({SAFE_MIN_RPM}-{SAFE_MAX_RPM}, default {DEFAULT_RPM})",
 )
 async def setkey(
@@ -220,7 +310,7 @@ async def setkey(
     await interaction.followup.send(
         f"✅ Saved & activated key for **{entry.torn_name} [{entry.torn_id}]** "
         f"(capped at **{entry.max_rpm} req/min** so you keep {100 - entry.max_rpm}+ req/min headroom).\n"
-        f"You are also subscribed to faction flip pings (`/notify False` to mute).{catalog_note}",
+        f"You are also subscribed to faction flip pings (`/notify False` to mute or `/notify True 250000` for big deals only).{catalog_note}",
         ephemeral=True,
     )
 
@@ -263,15 +353,25 @@ async def removekey(interaction: discord.Interaction) -> None:
     await interaction.response.send_message("🗑️ Your API key has been deleted.", ephemeral=True)
 
 
-@bot.tree.command(name="notify", description="Toggle whether you get pinged when a flip deal is found.")
-@app_commands.describe(enabled="True to receive @mention pings, False to mute")
-async def notify(interaction: discord.Interaction, enabled: bool) -> None:
-    bot.watcher.set_subscriber(interaction.user.id, enabled)
-    state = "🔔 Subscribed to" if enabled else "🔕 Muted"
-    await interaction.response.send_message(f"{state} faction flip deal pings.", ephemeral=True)
-
-
-item_group = app_commands.Group(name="item", description="Manage watched Torn items for Bazaar flipping.")
+@bot.tree.command(name="notify", description="Toggle deal pings and optional personal minimum total profit filter.")
+@app_commands.describe(
+    enabled="True to receive @mention pings, False to mute",
+    min_profit="Optional minimum total Bazaar profit ($) to ping you (e.g. 250000; 0 = all deals)",
+)
+async def notify(
+    interaction: discord.Interaction,
+    enabled: bool,
+    min_profit: Optional[int] = None,
+) -> None:
+    bot.watcher.set_subscriber(interaction.user.id, enabled, min_profit=min_profit)
+    if not enabled:
+        await interaction.response.send_message("🔕 Muted faction flip deal pings.", ephemeral=True)
+        return
+    threshold = bot.watcher.subscribers.get(interaction.user.id, 0)
+    filter_text = f" (only deals with **≥ ${threshold:,}** total Bazaar profit)" if threshold > 0 else " (all deals)"
+    await interaction.response.send_message(
+        f"🔔 Subscribed to faction flip deal pings{filter_text}.", ephemeral=True
+    )
 
 
 async def catalog_item_autocomplete(
@@ -285,6 +385,77 @@ async def catalog_item_autocomplete(
         )
         for it in matches
     ]
+
+
+@bot.tree.command(name="price", description="Instant live price check: Item Market, Weav3r Bazaar floor & flip break-even.")
+@app_commands.autocomplete(item=catalog_item_autocomplete)
+@app_commands.describe(item="Item name or Torn Item ID")
+async def price_command(interaction: discord.Interaction, item: str) -> None:
+    await interaction.response.defer()
+    cat_item = await bot.catalog.find_item(item)
+    if cat_item:
+        item_id, item_name, mv = cat_item.item_id, cat_item.name, cat_item.market_value
+    elif item.strip().isdigit():
+        item_id, item_name, mv = int(item.strip()), f"Item #{item.strip()}", 0
+    else:
+        await interaction.followup.send(f"❌ Item `{item}` not found in catalog.")
+        return
+
+    w_summary = await bot.weav3r.get_summary(item_id)
+    listings_text = "*(No active pool key to query Item Market)*"
+
+    key_entry = await bot.key_pool.acquire_next_key()
+    if key_entry:
+        try:
+            payload = await bot.torn_api.fetch_item_market(item_id, key_entry)
+            im = payload.get("itemmarket") or {}
+            v2_item = im.get("item") or {}
+            if v2_item.get("name"):
+                item_name = str(v2_item["name"])
+            if mv <= 0 and v2_item.get("average_price"):
+                mv = int(v2_item["average_price"])
+            top3 = (im.get("listings") or [])[:3]
+            if top3:
+                listings_text = "\n".join(
+                    f"• **${int(x.get('price', 0)):,}** (x{int(x.get('amount', 0)):,})"
+                    for x in top3
+                )
+            else:
+                listings_text = "No active Item Market listings."
+        except TornApiException as exc:
+            listings_text = f"Torn API error: {exc.message}"
+        except Exception as exc:
+            listings_text = f"Fetch error: {exc}"
+
+    encoded = urllib.parse.quote(item_name)
+    url = f"https://www.torn.com/page.php?sid=ItemMarket#/market/view=search&itemID={item_id}&itemName={encoded}"
+    embed = discord.Embed(
+        title=f"🔎 Price Check: {item_name} (#{item_id})",
+        url=url,
+        color=discord.Color.blue(),
+    )
+    embed.add_field(name="Torn Market Value", value=f"**${mv:,}**" if mv > 0 else "Unknown", inline=True)
+    if w_summary and w_summary.lowest_price:
+        bz_avg = f"\nAvg: ${w_summary.bazaar_average:,}" if w_summary.bazaar_average else ""
+        embed.add_field(
+            name="Live Bazaar Floor (Weav3r)",
+            value=f"**${w_summary.lowest_price:,}**{bz_avg}",
+            inline=True,
+        )
+    if mv > 0:
+        bz_3pct = int(mv * 0.97)
+        im_breakeven = int(mv * (1.0 - ITEM_MARKET_FEE_RATE))
+        embed.add_field(
+            name="Flip Targets (vs MV)",
+            value=f"Bazaar 3% target: ≤ **${bz_3pct:,}**\nItem Market 5% break-even: ≤ **${im_breakeven:,}**",
+            inline=False,
+        )
+    embed.add_field(name="Lowest Item Market Listings", value=listings_text, inline=False)
+    embed.set_footer(text="Click title to open Torn Item Market")
+    await interaction.followup.send(embed=embed)
+
+
+item_group = app_commands.Group(name="item", description="Manage watched Torn items for Bazaar flipping.")
 
 
 async def watched_item_autocomplete(
@@ -331,7 +502,7 @@ async def item_add(
         mv = 0
     else:
         hint = (
-            " Register an API key with `/setkey` first to load Torn's item catalog."
+            " Register a Public API key with `/setkey` first to load Torn's item catalog."
             if bot.catalog.count() == 0
             else ""
         )
@@ -378,8 +549,13 @@ async def item_remove(interaction: discord.Interaction, item: str) -> None:
     await interaction.response.send_message(f"🗑️ Removed **{removed_name}** (`#{target_id}`) from the watch list.")
 
 
-@item_group.command(name="clear", description="Clear all watched items.")
+@item_group.command(name="clear", description="Clear all watched items (officer-gated if configured).")
 async def item_clear(interaction: discord.Interaction) -> None:
+    if not is_officer_authorized(interaction, bot.watcher.admin_role_id):
+        await interaction.response.send_message(
+            "🔒 Only officers/admins can clear the faction watch list.", ephemeral=True
+        )
+        return
     count = bot.watcher.clear_items()
     await interaction.response.send_message(f"🧹 Cleared **{count}** watched item(s).")
 
@@ -418,7 +594,7 @@ async def item_list(interaction: discord.Interaction) -> None:
     await interaction.response.send_message(embed=embed)
 
 
-watch_group = app_commands.Group(name="watch", description="Start, stop, preset, or inspect the market watcher.")
+watch_group = app_commands.Group(name="watch", description="Control, preset, configure, or inspect the market watcher.")
 
 
 @watch_group.command(name="start", description="Activate the market watcher in this channel using active pool keys.")
@@ -445,19 +621,26 @@ async def watch_start(interaction: discord.Interaction) -> None:
     )
 
 
-@watch_group.command(name="stop", description="Pause the market watcher for the faction.")
+@watch_group.command(name="stop", description="Pause the market watcher for the faction (officer-gated if configured).")
 async def watch_stop(interaction: discord.Interaction) -> None:
+    if not is_officer_authorized(interaction, bot.watcher.admin_role_id):
+        await interaction.response.send_message(
+            "🔒 Only officers/admins can stop the faction watcher.", ephemeral=True
+        )
+        return
     bot.watcher.stop()
     await interaction.response.send_message("🛑 **TornFlipper Watcher paused.** Any member can run `/watch start` to resume.")
 
 
-@watch_group.command(name="preset", description="Load starter high-liquidity item presets (Plushies & Flowers).")
+@watch_group.command(name="preset", description="Load starter presets (Plushies, Flowers, Drugs/Boosters, War Meds).")
 @app_commands.choices(
     tier=[
+        app_commands.Choice(name="Drugs & Boosters — Xanax, E-DVDs, FHCs, Energy Cans, DP (14 items)", value="drugs_boosters"),
+        app_commands.Choice(name="War & Meds — Morphine, Blood Bags, Temps (11 items)", value="war_meds"),
         app_commands.Choice(name="Tier 1 — High-value Plushies & Flowers (10 items)", value="tier_1"),
         app_commands.Choice(name="Tier 2 — Mid-value Plushies & Flowers (9 items)", value="tier_2"),
         app_commands.Choice(name="Tier 3 — Budget Flowers (2 items)", value="tier_3"),
-        app_commands.Choice(name="All Tiers — All 21 Museum Plushies & Flowers", value="all"),
+        app_commands.Choice(name="All Plushies & Flowers — 21 Museum items", value="all"),
     ]
 )
 async def watch_preset(interaction: discord.Interaction, tier: str) -> None:
@@ -499,7 +682,7 @@ async def watch_status(interaction: discord.Interaction) -> None:
         state_icon = "🟢 Active" if e.active else "⏸️ Paused"
         used = e.limiter.used_calls()
         key_lines.append(
-            f"• **{e.torn_name}** (<@{e.discord_id}>): {state_icon} — `{used}/{e.limiter.max_calls} req/min` (total: {e.calls_made})"
+            f"• **{e.torn_name}** (<@{e.discord_id}>): {state_icon} — `{used}/{e.limiter.max_calls} req/min` (total: {e.calls_made:,})"
         )
 
     embed = discord.Embed(
@@ -511,11 +694,99 @@ async def watch_status(interaction: discord.Interaction) -> None:
     embed.add_field(name="Subscribers", value=str(len(bot.watcher.subscribers)), inline=True)
     embed.add_field(name="Catalog Cached", value=f"{bot.catalog.count():,} items", inline=True)
     embed.add_field(
+        name="Bazaar Sniping (Weav3r)",
+        value="🟢 Enabled" if bot.watcher.scan_bazaars else "⚪ Floor Only",
+        inline=True,
+    )
+    hv_text = (
+        f"<#{bot.watcher.high_value_channel_id}> (≥ ${bot.watcher.high_value_threshold:,})"
+        if bot.watcher.high_value_channel_id
+        else "Off (single channel)"
+    )
+    embed.add_field(name="High-Value Routing", value=hv_text, inline=True)
+    embed.add_field(
         name="API Key Pool",
         value="\n".join(key_lines) if key_lines else "No keys registered.",
         inline=False,
     )
     await interaction.response.send_message(embed=embed)
+
+
+@watch_group.command(name="stats", description="View faction key-pool contributor leaderboard & deal statistics.")
+async def watch_stats(interaction: discord.Interaction) -> None:
+    entries = sorted(bot.key_pool.list_entries(), key=lambda e: e.calls_made, reverse=True)
+    total_calls = sum(e.calls_made for e in entries)
+
+    board_lines = []
+    for idx, e in enumerate(entries[:15], start=1):
+        share = (e.calls_made / total_calls * 100.0) if total_calls > 0 else 0.0
+        status = "🟢" if e.active else "⏸️"
+        board_lines.append(
+            f"**#{idx}** {status} **{e.torn_name}** (<@{e.discord_id}>) — `{e.calls_made:,}` calls ({share:.1f}%)"
+        )
+
+    embed = discord.Embed(
+        title="🏆 TornFlipper — Faction Stats & Key Contributors",
+        color=discord.Color.gold(),
+    )
+    embed.add_field(name="Total Scans", value=f"{bot.watcher.scans_completed:,}", inline=True)
+    embed.add_field(name="Deals Spotted", value=f"{bot.watcher.deals_found_count:,}", inline=True)
+    embed.add_field(name="Deals Snagged ✅", value=f"{bot.watcher.deals_snagged_count:,}", inline=True)
+    embed.add_field(
+        name="Key Pool Contributors",
+        value="\n".join(board_lines) if board_lines else "No keys registered yet.",
+        inline=False,
+    )
+    await interaction.response.send_message(embed=embed)
+
+
+@watch_group.command(name="config", description="Configure officer role lock, high-value channel routing, and Bazaar sniping.")
+@app_commands.describe(
+    admin_role="Optional role required for /item clear, /watch stop, and /watch config",
+    clear_admin_role="Set True to remove the officer role lock",
+    high_value_channel="Optional channel for high-profit deals",
+    clear_high_value_channel="Set True to disable high-value channel routing",
+    high_value_threshold="Minimum total Bazaar profit ($) to route to high_value_channel (default 500000)",
+    scan_bazaars="Enable zero-quota live Bazaar sniping via Weav3r alongside Item Market",
+)
+async def watch_config(
+    interaction: discord.Interaction,
+    admin_role: Optional[discord.Role] = None,
+    clear_admin_role: bool = False,
+    high_value_channel: Optional[discord.TextChannel] = None,
+    clear_high_value_channel: bool = False,
+    high_value_threshold: Optional[int] = None,
+    scan_bazaars: Optional[bool] = None,
+) -> None:
+    if not is_officer_authorized(interaction, bot.watcher.admin_role_id):
+        await interaction.response.send_message(
+            "🔒 Only officers/admins can modify watcher configuration.", ephemeral=True
+        )
+        return
+
+    bot.watcher.update_config(
+        admin_role_id=admin_role.id if admin_role else None,
+        clear_admin_role=clear_admin_role,
+        high_value_channel_id=high_value_channel.id if high_value_channel else None,
+        clear_high_value_channel=clear_high_value_channel,
+        high_value_threshold=high_value_threshold,
+        scan_bazaars=scan_bazaars,
+    )
+
+    role_str = f"<@&{bot.watcher.admin_role_id}>" if bot.watcher.admin_role_id else "None (open)"
+    hv_str = (
+        f"<#{bot.watcher.high_value_channel_id}> (≥ ${bot.watcher.high_value_threshold:,})"
+        if bot.watcher.high_value_channel_id
+        else "Disabled"
+    )
+    bz_str = "🟢 Enabled" if bot.watcher.scan_bazaars else "⚪ Floor Only"
+
+    await interaction.response.send_message(
+        f"⚙️ **Updated TornFlipper Config**\n"
+        f"• Officer Role Lock: {role_str}\n"
+        f"• High-Value Channel: {hv_str}\n"
+        f"• Weav3r Bazaar Sniping: {bz_str}"
+    )
 
 
 catalog_group = app_commands.Group(name="catalog", description="Manage the cached Torn item catalog.")
