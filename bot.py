@@ -38,16 +38,49 @@ def load_presets(presets_path: Path = PRESETS_PATH) -> dict[str, list[dict]]:
     return json.loads(presets_path.read_text(encoding="utf-8"))
 
 
+def item_market_url(item_id: int, item_name: str) -> str:
+    encoded = urllib.parse.quote(item_name)
+    return f"https://www.torn.com/page.php?sid=ItemMarket#/market/view=search&itemID={item_id}&itemName={encoded}"
+
+
+def weav3r_bazaar_url(item_id: int) -> str:
+    return f"https://weav3r.dev/item/{item_id}"
+
+
 class DealActionView(discord.ui.View):
     """Persistent interactive buttons on deal alerts so faction members can mark listings snagged or gone."""
 
-    def __init__(self, watcher: FlipWatcher) -> None:
+    def __init__(
+        self,
+        watcher: FlipWatcher,
+        item_market_link: Optional[str] = None,
+        bazaar_link: Optional[str] = None,
+        bazaar_label: str = "Bazaars",
+    ) -> None:
         super().__init__(timeout=None)
         self.watcher = watcher
+        if item_market_link:
+            self.add_item(
+                discord.ui.Button(
+                    label="Item Market",
+                    emoji="🛒",
+                    style=discord.ButtonStyle.link,
+                    url=item_market_link,
+                )
+            )
+        if bazaar_link:
+            self.add_item(
+                discord.ui.Button(
+                    label=bazaar_label,
+                    emoji="🏪",
+                    style=discord.ButtonStyle.link,
+                    url=bazaar_link,
+                )
+            )
 
     def _disable_all(self) -> None:
         for child in self.children:
-            if isinstance(child, discord.ui.Button):
+            if isinstance(child, discord.ui.Button) and child.style != discord.ButtonStyle.link:
                 child.disabled = True
 
     @discord.ui.button(
@@ -211,10 +244,25 @@ class TornFlipperBot(discord.Client):
         if deal.is_high_mug_risk and deal.mug_risk_reason:
             embed.add_field(name="⚠️ Mug Risk", value=deal.mug_risk_reason, inline=False)
 
-        link_hint = "Click title to open Seller Bazaar" if deal.origin == "bazaar" else "Click title to open Torn Item Market"
+        im_link = item_market_url(deal.item_id, deal.item_name)
+        bz_link = deal.market_url if deal.origin == "bazaar" else weav3r_bazaar_url(deal.item_id)
+        bz_label = "Seller Bazaar" if deal.origin == "bazaar" else "Browse Bazaars"
+        embed.add_field(
+            name="Quick Links",
+            value=f"[🛒 Item Market]({im_link}) • [🏪 {bz_label}]({bz_link})",
+            inline=False,
+        )
+
+        link_hint = "Click title or buttons to open Torn"
         embed.set_footer(text=f"{link_hint} • Manual buy only")
 
-        await channel.send(content=pings or None, embed=embed, view=DealActionView(self.watcher))
+        view = DealActionView(
+            self.watcher,
+            item_market_link=im_link,
+            bazaar_link=bz_link,
+            bazaar_label=bz_label,
+        )
+        await channel.send(content=pings or None, embed=embed, view=view)
 
     async def handle_notice(self, message: str) -> None:
         channel_id = self.watcher.alert_channel_id
@@ -402,6 +450,7 @@ async def price_command(interaction: discord.Interaction, item: str) -> None:
         return
 
     w_summary = await bot.weav3r.get_summary(item_id)
+    w_bazaars = await bot.weav3r.fetch_bazaar_listings(item_id)
     listings_text = "*(No active pool key to query Item Market)*"
 
     key_entry = await bot.key_pool.acquire_next_key()
@@ -427,11 +476,26 @@ async def price_command(interaction: discord.Interaction, item: str) -> None:
         except Exception as exc:
             listings_text = f"Fetch error: {exc}"
 
-    encoded = urllib.parse.quote(item_name)
-    url = f"https://www.torn.com/page.php?sid=ItemMarket#/market/view=search&itemID={item_id}&itemName={encoded}"
+    im_link = item_market_url(item_id, item_name)
+    all_bz_link = weav3r_bazaar_url(item_id)
+    cheapest_bz_link: Optional[str] = None
+    bazaar_lines: list[str] = []
+
+    if w_bazaars and w_bazaars.get("listings"):
+        for bz in (w_bazaars.get("listings") or [])[:3]:
+            bz_price = int(bz.get("price") or 0)
+            bz_qty = int(bz.get("quantity") or 0)
+            pid = int(bz.get("player_id") or 0)
+            pname = str(bz.get("player_name") or f"Player [{pid}]")
+            if bz_price > 0 and pid > 0:
+                seller_url = f"https://www.torn.com/bazaar.php?userId={pid}"
+                if cheapest_bz_link is None:
+                    cheapest_bz_link = seller_url
+                bazaar_lines.append(f"• [**${bz_price:,}**]({seller_url}) (x{bz_qty:,}) — {pname}")
+
     embed = discord.Embed(
         title=f"🔎 Price Check: {item_name} (#{item_id})",
-        url=url,
+        url=im_link,
         color=discord.Color.blue(),
     )
     embed.add_field(name="Torn Market Value", value=f"**${mv:,}**" if mv > 0 else "Unknown", inline=True)
@@ -451,8 +515,25 @@ async def price_command(interaction: discord.Interaction, item: str) -> None:
             inline=False,
         )
     embed.add_field(name="Lowest Item Market Listings", value=listings_text, inline=False)
-    embed.set_footer(text="Click title to open Torn Item Market")
-    await interaction.followup.send(embed=embed)
+    if bazaar_lines:
+        embed.add_field(name="Lowest Live Bazaars", value="\n".join(bazaar_lines), inline=False)
+
+    quick_links = [f"[🛒 Item Market]({im_link})"]
+    if cheapest_bz_link:
+        quick_links.append(f"[🏪 Cheapest Bazaar]({cheapest_bz_link})")
+    quick_links.append(f"[🌐 All Bazaars]({all_bz_link})")
+    embed.add_field(name="Quick Links", value=" • ".join(quick_links), inline=False)
+    embed.set_footer(text="Click buttons or links to open Torn Item Market / Bazaar")
+
+    link_view = discord.ui.View()
+    link_view.add_item(discord.ui.Button(label="Item Market", emoji="🛒", style=discord.ButtonStyle.link, url=im_link))
+    if cheapest_bz_link:
+        link_view.add_item(
+            discord.ui.Button(label="Cheapest Bazaar", emoji="🏪", style=discord.ButtonStyle.link, url=cheapest_bz_link)
+        )
+    link_view.add_item(discord.ui.Button(label="All Bazaars", emoji="🌐", style=discord.ButtonStyle.link, url=all_bz_link))
+
+    await interaction.followup.send(embed=embed, view=link_view)
 
 
 item_group = app_commands.Group(name="item", description="Manage watched Torn items for Bazaar flipping.")
