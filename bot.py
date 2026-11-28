@@ -185,8 +185,6 @@ class TornFlipperBot(discord.Client):
         if not isinstance(channel, discord.abc.Messageable):
             return
 
-        matched_ids = self.watcher.matching_subscribers(deal)
-        pings = " ".join(f"<@{uid}>" for uid in matched_ids)
         color = discord.Color.orange() if deal.is_high_mug_risk else (
             discord.Color.teal() if deal.origin == "bazaar" else discord.Color.green()
         )
@@ -281,7 +279,11 @@ class TornFlipperBot(discord.Client):
             bazaar_link=bz_link,
             bazaar_label=bz_label,
         )
-        await channel.send(content=pings or None, embed=embed, view=view)
+        await channel.send(
+            embed=embed,
+            view=view,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
 
     async def handle_notice(self, message: str) -> None:
         channel_id = self.watcher.alert_channel_id
