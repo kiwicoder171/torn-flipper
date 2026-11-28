@@ -180,7 +180,7 @@ def evaluate_flip_listings(
             )
         )
 
-    deals.sort(key=lambda d: d.listed_price)
+    deals.sort(key=lambda d: (d.listed_price, -d.amount))
     return deals
 
 
@@ -279,5 +279,5 @@ def evaluate_bazaar_listings(
             )
         )
 
-    deals.sort(key=lambda d: d.listed_price)
+    deals.sort(key=lambda d: (d.listed_price, -d.amount))
     return deals

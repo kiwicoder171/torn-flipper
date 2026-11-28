@@ -382,3 +382,92 @@ def test_presets_json_valid():
     assert len(data["war_meds"]) == 11
     total = sum(len(v) for v in data.values())
     assert total == 46
+
+
+def test_watcher_dedup_prevents_partial_buy_same_price_and_ttl_resends(monkeypatch):
+    async def run():
+        now = [1000.0]
+        monkeypatch.setattr("watcher.time.monotonic", lambda: now[0])
+
+        pool = KeyPool()
+        pool.set_key(1, "Alice", 11, "KEY_1", max_rpm=35)
+        cat = ItemCatalog()
+        cat.seed_items([TornItem(item_id=206, name="Xanax", market_value=840000)])
+
+        torn_api = FakeTornApi(
+            payload={
+                "itemmarket": {
+                    "listings": [
+                        {"price": 800000, "amount": 5},
+                        {"price": 800000, "amount": 12},  # Same price, larger stack should win
+                    ]
+                }
+            }
+        )
+        weav3r = FakeWeav3r(
+            Weav3rItemSummary(206, "Xanax", lowest_price=795000, bazaar_average=830000, market_price=840000),
+            bz_payload={
+                "item_id": 206,
+                "item_name": "Xanax",
+                "market_price": 840000,
+                "listings": [
+                    {"player_id": 555, "player_name": "BazaarKing", "quantity": 28, "price": 795000},
+                ],
+            },
+        )
+        sent = []
+
+        async def on_deal(deal):
+            sent.append(deal)
+
+        watcher = FlipWatcher(
+            key_pool=pool,
+            catalog=cat,
+            torn_api=torn_api,
+            weav3r=weav3r,
+            dedup_ttl=600.0,
+            on_deal=on_deal,
+        )
+        watcher.update_config(scan_bazaars=True)
+        watcher.add_item(206, "Xanax", min_profit_pct=3.0)
+
+        # Pass 1: 1 itemmarket alert (largest stack x12) + 1 bazaar alert (x28)
+        first = await watcher.scan_once()
+        assert len(first) == 2
+        im_deal = next(d for d in first if d.origin == "itemmarket")
+        assert im_deal.amount == 12
+
+        # Pass 2: Partial buys reduce both quantities at the same prices -> NO duplicate alerts
+        now[0] += 300.0
+        torn_api.payload = {"itemmarket": {"listings": [{"price": 800000, "amount": 7}]}}
+        weav3r.bz_payload["listings"] = [
+            {"player_id": 555, "player_name": "BazaarKing", "quantity": 19, "price": 795000}
+        ]
+        assert await watcher.scan_once() == []
+
+        # Pass 3: Another 400s later (700s total > 600s TTL), still active -> STILL suppressed by sliding refresh
+        now[0] += 400.0
+        assert await watcher.scan_once() == []
+
+        # Pass 4: Seller drops price -> genuinely new deal DOES alert
+        now[0] += 10.0
+        weav3r.bz_payload["listings"] = [
+            {"player_id": 555, "player_name": "BazaarKing", "quantity": 19, "price": 790000}
+        ]
+        fourth = await watcher.scan_once()
+        assert len(fourth) == 1
+        assert fourth[0].origin == "bazaar" and fourth[0].listed_price == 790000
+
+        # Pass 5: Listings disappear for >600s, then a new listing at 800k appears -> alerts again
+        now[0] += 10.0
+        torn_api.payload = {"itemmarket": {"listings": []}}
+        weav3r.bz_payload["listings"] = []
+        assert await watcher.scan_once() == []
+
+        now[0] += 650.0
+        torn_api.payload = {"itemmarket": {"listings": [{"price": 800000, "amount": 4}]}}
+        fifth = await watcher.scan_once()
+        assert len(fifth) == 1
+        assert fifth[0].origin == "itemmarket" and fifth[0].listed_price == 800000
+
+    asyncio.run(run())

@@ -45,16 +45,25 @@ class WatchedItem:
 
 
 class TTLCache:
-    """In-memory deduplication cache so identical market listings aren't re-pinged."""
+    """
+    In-memory sliding deduplication cache so identical listings aren't re-pinged.
+    Active listings stay suppressed for as long as they remain on the market/bazaar
+    (via touch/refresh on each scan) and remain suppressed for `ttl_seconds` after
+    they disappear to absorb API/Weav3r cache flicker.
+    """
 
-    def __init__(self, ttl_seconds: float = 120.0):
+    def __init__(self, ttl_seconds: float = 600.0):
         self.ttl_seconds = ttl_seconds
         self._store: dict[str, float] = {}
 
-    def seen_recently(self, key: str) -> bool:
+    def seen_recently(self, key: str, refresh: bool = False) -> bool:
         now = time.monotonic()
         self._purge(now)
-        return key in self._store
+        if key in self._store:
+            if refresh:
+                self._store[key] = now
+            return True
+        return False
 
     def mark(self, key: str) -> None:
         now = time.monotonic()
@@ -81,7 +90,7 @@ class FlipWatcher:
         weav3r: Optional[Weav3rClient] = None,
         storage_path: Optional[Path] = None,
         scan_interval: float = 3.0,
-        dedup_ttl: float = 120.0,
+        dedup_ttl: float = 600.0,
         on_deal: Optional[Callable[[FlipDeal], Awaitable[None]]] = None,
         on_notice: Optional[Callable[[str], Awaitable[None]]] = None,
     ):
@@ -289,14 +298,22 @@ class FlipWatcher:
                         )
 
             for deal in deals:
-                dedup_key = f"{deal.origin}:{deal.item_id}:{deal.seller_id or 0}:{deal.listed_price}:{deal.amount}"
-                if self.dedup_cache.seen_recently(dedup_key):
+                if deal.origin == "bazaar":
+                    dedup_key = f"bazaar:{deal.item_id}:{deal.seller_id or 0}:{deal.listed_price}"
+                else:
+                    dedup_key = f"itemmarket:{deal.item_id}:{deal.listed_price}"
+
+                if self.dedup_cache.seen_recently(dedup_key, refresh=True):
                     continue
+                if self.on_deal:
+                    try:
+                        await self.on_deal(deal)
+                    except Exception as exc:
+                        logger.error("Failed to dispatch deal alert (%s): %s", dedup_key, exc)
+                        continue
                 self.dedup_cache.mark(dedup_key)
                 found_deals.append(deal)
                 self.deals_found_count += 1
-                if self.on_deal:
-                    await self.on_deal(deal)
 
         if found_deals:
             self._save()
