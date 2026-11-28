@@ -110,6 +110,7 @@ class FlipWatcher:
         self.high_value_threshold: int = 500_000
         self.admin_role_id: Optional[int] = None
         self.scan_bazaars: bool = False
+        self.pricelist_trader_id: Optional[int] = None
 
         self.watched_items: dict[int, WatchedItem] = {}
         # Maps discord_id -> personal minimum total Bazaar profit ($) for @mention pings
@@ -191,6 +192,8 @@ class FlipWatcher:
         clear_high_value_channel: bool = False,
         high_value_threshold: Optional[int] = None,
         scan_bazaars: Optional[bool] = None,
+        pricelist_trader_id: Optional[int] = None,
+        clear_pricelist_trader: bool = False,
     ) -> None:
         if clear_admin_role:
             self.admin_role_id = None
@@ -207,6 +210,11 @@ class FlipWatcher:
 
         if scan_bazaars is not None:
             self.scan_bazaars = bool(scan_bazaars)
+
+        if clear_pricelist_trader:
+            self.pricelist_trader_id = None
+        elif pricelist_trader_id is not None and pricelist_trader_id > 0:
+            self.pricelist_trader_id = int(pricelist_trader_id)
 
         self._save()
 
@@ -235,6 +243,11 @@ class FlipWatcher:
             return []
 
         weav3r_summaries = await self.weav3r.get_all_summaries() if self.weav3r else {}
+        pricelist = (
+            await self.weav3r.get_pricelist(self.pricelist_trader_id)
+            if (self.weav3r and self.pricelist_trader_id)
+            else {}
+        )
         found_deals: list[FlipDeal] = []
 
         for w_item in list(self.watched_items.values()):
@@ -246,6 +259,13 @@ class FlipWatcher:
             resolved_name = cat_item.name if cat_item else w_item.item_name
             w_summary = weav3r_summaries.get(w_item.item_id)
             bazaar_floor = w_summary.lowest_price if w_summary else None
+            pl_entry = pricelist.get(w_item.item_id)
+            pl_price = pl_entry.buy_price if (pl_entry and pl_entry.buy_price > 0) else None
+            effective_max_price = (
+                w_item.max_price
+                if (w_item.max_price is not None and w_item.max_price > 0)
+                else pl_price
+            )
 
             key_entry = await self.key_pool.acquire_next_key()
             if not key_entry:
@@ -270,16 +290,17 @@ class FlipWatcher:
                 market_value=market_value,
                 market_payload=payload,
                 min_profit_pct=w_item.min_profit_pct,
-                max_price=w_item.max_price,
+                max_price=effective_max_price,
                 min_profit=w_item.min_profit,
                 bazaar_floor=bazaar_floor,
+                pricelist_price=pl_price,
             )
 
             # Optional zero-quota live Bazaar sniping via Weav3r
             if self.scan_bazaars and self.weav3r and bazaar_floor:
                 target_est = (
-                    w_item.max_price
-                    if (w_item.max_price and w_item.max_price > 0)
+                    effective_max_price
+                    if (effective_max_price and effective_max_price > 0)
                     else int(market_value * (1.0 - w_item.min_profit_pct / 100.0))
                 )
                 if target_est > 0 and bazaar_floor <= target_est:
@@ -292,8 +313,9 @@ class FlipWatcher:
                                 market_value=market_value,
                                 weav3r_payload=bz_payload,
                                 min_profit_pct=w_item.min_profit_pct,
-                                max_price=w_item.max_price,
+                                max_price=effective_max_price,
                                 min_profit=w_item.min_profit,
+                                pricelist_price=pl_price,
                             )
                         )
 
@@ -344,6 +366,8 @@ class FlipWatcher:
             self.high_value_threshold = int(raw.get("high_value_threshold", 500_000))
             self.admin_role_id = raw.get("admin_role_id")
             self.scan_bazaars = bool(raw.get("scan_bazaars", False))
+            raw_pl = raw.get("pricelist_trader_id")
+            self.pricelist_trader_id = int(raw_pl) if raw_pl else None
             self.watching = bool(raw.get("watching", False))
             self.scans_completed = int(raw.get("scans_completed", 0))
             self.deals_found_count = int(raw.get("deals_found_count", 0))
@@ -371,6 +395,7 @@ class FlipWatcher:
             "high_value_threshold": self.high_value_threshold,
             "admin_role_id": self.admin_role_id,
             "scan_bazaars": self.scan_bazaars,
+            "pricelist_trader_id": self.pricelist_trader_id,
             "watching": self.watching,
             "scans_completed": self.scans_completed,
             "deals_found_count": self.deals_found_count,

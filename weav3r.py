@@ -19,28 +19,42 @@ class Weav3rItemSummary:
     total_bazaars: int = 0
 
 
+@dataclass(frozen=True)
+class Weav3rPricelistItem:
+    item_id: int
+    name: str
+    buy_price: int
+    bulk_threshold: Optional[int] = None
+    bulk_buy_price: Optional[int] = None
+
+
 class Weav3rClient:
     """
-    Zero-quota live Torn Bazaar price client backed by https://weav3r.dev/api/marketplace.
+    Zero-quota live Torn Bazaar price & trader pricelist client backed by https://weav3r.dev/api.
     Gracefully returns None / empty dicts if the upstream service is unreachable.
     """
 
     SUMMARY_URL = "https://weav3r.dev/api/marketplace"
     ITEM_URL = "https://weav3r.dev/api/marketplace/{item_id}"
+    PRICELIST_URL = "https://weav3r.dev/api/pricelist/{trader_id}"
 
     def __init__(
         self,
         session: Optional[aiohttp.ClientSession] = None,
         cache_ttl_seconds: float = 60.0,
+        pricelist_ttl_seconds: float = 300.0,
         timeout_seconds: float = 8.0,
     ):
         self._external_session = session is not None
         self._session = session
         self.cache_ttl_seconds = cache_ttl_seconds
+        self.pricelist_ttl_seconds = pricelist_ttl_seconds
         self.timeout = aiohttp.ClientTimeout(total=timeout_seconds)
         self._cache: dict[int, Weav3rItemSummary] = {}
         self._last_fetch: float = 0.0
         self._lock = asyncio.Lock()
+        self._pricelist_cache: dict[int, tuple[float, dict[int, Weav3rPricelistItem]]] = {}
+        self._pricelist_lock = asyncio.Lock()
 
     async def get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -107,3 +121,55 @@ class Weav3rClient:
         except Exception as exc:
             logger.warning("Weav3r item %s fetch failed: %s", item_id, exc)
             return None
+
+    def get_cached_pricelist(self, trader_id: int) -> dict[int, Weav3rPricelistItem]:
+        """Return currently cached pricelist items for `trader_id` without network I/O."""
+        entry = self._pricelist_cache.get(trader_id)
+        return entry[1] if entry else {}
+
+    async def get_pricelist(
+        self, trader_id: int, force: bool = False
+    ) -> dict[int, Weav3rPricelistItem]:
+        """Fetch and cache a Weav3r trader's public pricelist (/api/pricelist/{trader_id})."""
+        now = time.monotonic()
+        cached = self._pricelist_cache.get(trader_id)
+        if not force and cached and (now - cached[0]) < self.pricelist_ttl_seconds:
+            return cached[1]
+
+        async with self._pricelist_lock:
+            now = time.monotonic()
+            cached = self._pricelist_cache.get(trader_id)
+            if not force and cached and (now - cached[0]) < self.pricelist_ttl_seconds:
+                return cached[1]
+
+            try:
+                session = await self.get_session()
+                url = self.PRICELIST_URL.format(trader_id=trader_id)
+                async with session.get(url) as resp:
+                    if resp.status != 200:
+                        logger.warning("Weav3r pricelist %s HTTP %s", trader_id, resp.status)
+                        return cached[1] if cached else {}
+                    data = await resp.json()
+
+                parsed: dict[int, Weav3rPricelistItem] = {}
+                if isinstance(data, list):
+                    for raw in data:
+                        iid = raw.get("itemId")
+                        buy_price = raw.get("buyPrice")
+                        if iid is None or int(iid) <= 0 or not buy_price or int(buy_price) <= 0:
+                            continue
+                        item_id = int(iid)
+                        parsed[item_id] = Weav3rPricelistItem(
+                            item_id=item_id,
+                            name=str(raw.get("name") or f"Item #{item_id}"),
+                            buy_price=int(buy_price),
+                            bulk_threshold=int(raw["bulkThreshold"]) if raw.get("bulkThreshold") else None,
+                            bulk_buy_price=int(raw["bulkBuyPrice"]) if raw.get("bulkBuyPrice") else None,
+                        )
+                if parsed:
+                    self._pricelist_cache[trader_id] = (time.monotonic(), parsed)
+                    return parsed
+            except Exception as exc:
+                logger.warning("Weav3r pricelist %s fetch failed: %s", trader_id, exc)
+
+            return cached[1] if cached else {}

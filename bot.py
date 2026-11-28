@@ -47,6 +47,10 @@ def weav3r_bazaar_url(item_id: int) -> str:
     return f"https://weav3r.dev/item/{item_id}"
 
 
+def weav3r_pricelist_url(trader_id: int) -> str:
+    return f"https://weav3r.dev/pricelist/{trader_id}"
+
+
 class DealActionView(discord.ui.View):
     """Persistent interactive buttons on deal alerts so faction members can mark listings snagged or gone."""
 
@@ -235,6 +239,18 @@ class TornFlipperBot(discord.Client):
                 value=f"${deal.bazaar_floor:,}",
                 inline=True,
             )
+        if deal.pricelist_price:
+            pl_diff = deal.pricelist_price - deal.listed_price
+            pl_total = pl_diff * deal.amount
+            pl_sign = "+" if pl_diff >= 0 else "-"
+            embed.add_field(
+                name=f"Pricelist Ceiling (#{self.watcher.pricelist_trader_id})",
+                value=(
+                    f"**${deal.pricelist_price:,}**\n"
+                    f"({pl_sign}${abs(pl_diff):,}/ea • {pl_sign}${abs(pl_total):,} total)"
+                ),
+                inline=True,
+            )
         if deal.price_divergence_warning:
             embed.add_field(
                 name="📉 Crash Guard Active",
@@ -247,9 +263,12 @@ class TornFlipperBot(discord.Client):
         im_link = item_market_url(deal.item_id, deal.item_name)
         bz_link = deal.market_url if deal.origin == "bazaar" else weav3r_bazaar_url(deal.item_id)
         bz_label = "Seller Bazaar" if deal.origin == "bazaar" else "Browse Bazaars"
+        quick_links = [f"[🛒 Item Market]({im_link})", f"[🏪 {bz_label}]({bz_link})"]
+        if self.watcher.pricelist_trader_id:
+            quick_links.append(f"[📋 Pricelist]({weav3r_pricelist_url(self.watcher.pricelist_trader_id)})")
         embed.add_field(
             name="Quick Links",
-            value=f"[🛒 Item Market]({im_link}) • [🏪 {bz_label}]({bz_link})",
+            value=" • ".join(quick_links),
             inline=False,
         )
 
@@ -649,12 +668,20 @@ async def item_list(interaction: discord.Interaction) -> None:
         )
         return
 
+    pricelist = (
+        bot.weav3r.get_cached_pricelist(bot.watcher.pricelist_trader_id)
+        if bot.watcher.pricelist_trader_id
+        else {}
+    )
     lines = []
     for wi in list(bot.watcher.watched_items.values())[:25]:
         cat_item = bot.catalog.get_item_sync(wi.item_id)
         mv = cat_item.market_value if cat_item else 0
+        pl_item = pricelist.get(wi.item_id)
         if wi.max_price is not None:
-            target_str = f"Max Buy `${wi.max_price:,}`"
+            target_str = f"Manual Max Buy `${wi.max_price:,}`"
+        elif pl_item and pl_item.buy_price > 0:
+            target_str = f"Pricelist Ceiling `${pl_item.buy_price:,}` (`#{bot.watcher.pricelist_trader_id}`)"
         elif mv > 0:
             target = int(mv * (1.0 - wi.min_profit_pct / 100.0))
             target_str = f"MV `${mv:,}` | Ceiling `${target:,}` (`-{wi.min_profit_pct:.1f}%`)"
@@ -785,6 +812,12 @@ async def watch_status(interaction: discord.Interaction) -> None:
         else "Off (single channel)"
     )
     embed.add_field(name="High-Value Routing", value=hv_text, inline=True)
+    pl_text = (
+        f"🟢 [Trader #{bot.watcher.pricelist_trader_id}]({weav3r_pricelist_url(bot.watcher.pricelist_trader_id)})"
+        if bot.watcher.pricelist_trader_id
+        else "Off (Torn MV)"
+    )
+    embed.add_field(name="Pricelist Ceiling (Weav3r)", value=pl_text, inline=True)
     embed.add_field(
         name="API Key Pool",
         value="\n".join(key_lines) if key_lines else "No keys registered.",
@@ -821,7 +854,7 @@ async def watch_stats(interaction: discord.Interaction) -> None:
     await interaction.response.send_message(embed=embed)
 
 
-@watch_group.command(name="config", description="Configure officer role lock, high-value channel routing, and Bazaar sniping.")
+@watch_group.command(name="config", description="Configure officer role lock, high-value routing, Bazaar sniping & Weav3r pricelist.")
 @app_commands.describe(
     admin_role="Optional role required for /item clear, /watch stop, and /watch config",
     clear_admin_role="Set True to remove the officer role lock",
@@ -829,6 +862,8 @@ async def watch_stats(interaction: discord.Interaction) -> None:
     clear_high_value_channel="Set True to disable high-value channel routing",
     high_value_threshold="Minimum total Bazaar profit ($) to route to high_value_channel (default 500000)",
     scan_bazaars="Enable zero-quota live Bazaar sniping via Weav3r alongside Item Market",
+    pricelist_trader_id="Weav3r trader ID (e.g. 2982905) to pull live buy-price ceilings from",
+    clear_pricelist_trader="Set True to disable Weav3r pricelist ceilings and revert to Torn MV",
 )
 async def watch_config(
     interaction: discord.Interaction,
@@ -838,6 +873,8 @@ async def watch_config(
     clear_high_value_channel: bool = False,
     high_value_threshold: Optional[int] = None,
     scan_bazaars: Optional[bool] = None,
+    pricelist_trader_id: Optional[int] = None,
+    clear_pricelist_trader: bool = False,
 ) -> None:
     if not is_officer_authorized(interaction, bot.watcher.admin_role_id):
         await interaction.response.send_message(
@@ -845,6 +882,7 @@ async def watch_config(
         )
         return
 
+    await interaction.response.defer()
     bot.watcher.update_config(
         admin_role_id=admin_role.id if admin_role else None,
         clear_admin_role=clear_admin_role,
@@ -852,7 +890,14 @@ async def watch_config(
         clear_high_value_channel=clear_high_value_channel,
         high_value_threshold=high_value_threshold,
         scan_bazaars=scan_bazaars,
+        pricelist_trader_id=pricelist_trader_id,
+        clear_pricelist_trader=clear_pricelist_trader,
     )
+
+    pl_loaded_note = ""
+    if bot.watcher.pricelist_trader_id:
+        loaded = await bot.weav3r.get_pricelist(bot.watcher.pricelist_trader_id, force=True)
+        pl_loaded_note = f" ({len(loaded):,} items loaded)" if loaded else " (⚠️ fetch returned 0 items)"
 
     role_str = f"<@&{bot.watcher.admin_role_id}>" if bot.watcher.admin_role_id else "None (open)"
     hv_str = (
@@ -861,12 +906,18 @@ async def watch_config(
         else "Disabled"
     )
     bz_str = "🟢 Enabled" if bot.watcher.scan_bazaars else "⚪ Floor Only"
+    pl_str = (
+        f"🟢 [Trader #{bot.watcher.pricelist_trader_id}]({weav3r_pricelist_url(bot.watcher.pricelist_trader_id)}){pl_loaded_note}"
+        if bot.watcher.pricelist_trader_id
+        else "Off (Torn MV)"
+    )
 
-    await interaction.response.send_message(
+    await interaction.followup.send(
         f"⚙️ **Updated TornFlipper Config**\n"
         f"• Officer Role Lock: {role_str}\n"
         f"• High-Value Channel: {hv_str}\n"
-        f"• Weav3r Bazaar Sniping: {bz_str}"
+        f"• Weav3r Bazaar Sniping: {bz_str}\n"
+        f"• Weav3r Pricelist Ceiling: {pl_str}"
     )
 
 

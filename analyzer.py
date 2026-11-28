@@ -33,6 +33,7 @@ class FlipDeal:
     reference_price: int = 0
     bazaar_floor: Optional[int] = None
     price_divergence_warning: Optional[str] = None
+    pricelist_price: Optional[int] = None
 
 
 def _compute_active_median(listings: list[dict[str, Any]], price_key: str, qty_key: str) -> int:
@@ -85,6 +86,7 @@ def evaluate_flip_listings(
     enable_mug_risk_warning: bool = True,
     crash_guard: bool = True,
     bazaar_floor: Optional[int] = None,
+    pricelist_price: Optional[int] = None,
 ) -> list[FlipDeal]:
     """
     Evaluate Torn API v2 Item Market listings for 0%-tax Bazaar flipping.
@@ -177,6 +179,7 @@ def evaluate_flip_listings(
                 reference_price=reference_price,
                 bazaar_floor=bazaar_floor,
                 price_divergence_warning=divergence_warning,
+                pricelist_price=pricelist_price,
             )
         )
 
@@ -194,6 +197,7 @@ def evaluate_bazaar_listings(
     min_profit: int = 0,
     enable_mug_risk_warning: bool = True,
     crash_guard: bool = True,
+    pricelist_price: Optional[int] = None,
 ) -> list[FlipDeal]:
     """
     Evaluate live Bazaar listings from Weav3r (0 Torn API quota) for Bazaar flipping.
@@ -276,6 +280,7 @@ def evaluate_bazaar_listings(
                 reference_price=reference_price,
                 bazaar_floor=bazaar_floor,
                 price_divergence_warning=divergence_warning,
+                pricelist_price=pricelist_price,
             )
         )
 

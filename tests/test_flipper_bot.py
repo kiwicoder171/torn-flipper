@@ -12,7 +12,7 @@ from item_catalog import ItemCatalog, TornItem, parse_torn_items_payload
 from key_pool import KeyPool, SAFE_MAX_RPM, SAFE_MIN_RPM
 from torn_api import TornApiException
 from watcher import FlipWatcher
-from weav3r import Weav3rItemSummary
+from weav3r import Weav3rItemSummary, Weav3rPricelistItem
 
 
 def test_key_pool_clamps_rpm_and_toggles(tmp_path):
@@ -244,15 +244,19 @@ class FakeTornApi:
 
 
 class FakeWeav3r:
-    def __init__(self, summary: Weav3rItemSummary, bz_payload=None):
+    def __init__(self, summary: Weav3rItemSummary, bz_payload=None, pricelist=None):
         self.summary = summary
         self.bz_payload = bz_payload
+        self.pricelist = pricelist or {}
 
     async def get_all_summaries(self, force: bool = False):
         return {self.summary.item_id: self.summary}
 
     async def fetch_bazaar_listings(self, item_id: int):
         return self.bz_payload
+
+    async def get_pricelist(self, trader_id: int, force: bool = False):
+        return self.pricelist
 
 
 def test_watcher_scan_once_with_weav3r_bazaar_and_dedup():
@@ -469,5 +473,71 @@ def test_watcher_dedup_prevents_partial_buy_same_price_and_ttl_resends(monkeypat
         fifth = await watcher.scan_once()
         assert len(fifth) == 1
         assert fifth[0].origin == "itemmarket" and fifth[0].listed_price == 800000
+
+    asyncio.run(run())
+
+
+def test_watcher_weav3r_pricelist_ceiling_priority_and_fallback(tmp_path):
+    async def run():
+        pool = KeyPool()
+        pool.set_key(1, "Alice", 11, "KEY_1", max_rpm=35)
+        cat = ItemCatalog()
+        cat.seed_items(
+            [
+                TornItem(item_id=206, name="Xanax", market_value=835000),
+                TornItem(item_id=366, name="Erotic DVD", market_value=3900000),
+                TornItem(item_id=999, name="Unlisted Item", market_value=100000),
+            ]
+        )
+
+        payloads = {
+            206: {"itemmarket": {"listings": [{"price": 809000, "amount": 5}, {"price": 815000, "amount": 5}]}},
+            366: {"itemmarket": {"listings": [{"price": 3850000, "amount": 2}]}},
+            999: {"itemmarket": {"listings": [{"price": 94000, "amount": 3}]}},
+        }
+
+        class MultiItemTornApi(FakeTornApi):
+            async def fetch_item_market(self, item_id: int, key_entry):
+                return payloads[item_id]
+
+        weav3r = FakeWeav3r(
+            Weav3rItemSummary(206, "Xanax", lowest_price=810000, bazaar_average=811000, market_price=835000),
+            pricelist={
+                206: Weav3rPricelistItem(item_id=206, name="Xanax", buy_price=810000),
+                366: Weav3rPricelistItem(item_id=366, name="Erotic DVD", buy_price=3799687),
+            },
+        )
+        state_file = tmp_path / "flip_state.json"
+        watcher = FlipWatcher(
+            key_pool=pool,
+            catalog=cat,
+            torn_api=MultiItemTornApi(),
+            weav3r=weav3r,
+            storage_path=state_file,
+        )
+        watcher.update_config(pricelist_trader_id=2982905)
+        # 1) Auto pricelist ceiling ($810,000) -> 809,000 alerts, 815,000 does not
+        watcher.add_item(206, "Xanax", min_profit_pct=5.0)
+        # 2) Manual max_price ($3,860,000) overrides pricelist ($3,799,687) -> 3,850,000 alerts
+        watcher.add_item(366, "Erotic DVD", min_profit_pct=5.0, max_price=3860000)
+        # 3) Not on pricelist -> falls back to Torn MV ($100,000 * 0.95 = $95,000) -> 94,000 alerts
+        watcher.add_item(999, "Unlisted Item", min_profit_pct=5.0)
+
+        deals = await watcher.scan_once()
+        by_id = {d.item_id: d for d in deals}
+        assert set(by_id.keys()) == {206, 366, 999}
+        assert by_id[206].listed_price == 809000
+        assert by_id[206].target_price == 810000
+        assert by_id[206].pricelist_price == 810000
+        assert by_id[366].target_price == 3860000
+        assert by_id[366].pricelist_price == 3799687
+        assert by_id[999].target_price == 95000
+        assert by_id[999].pricelist_price is None
+
+        # Verify pricelist_trader_id persisted across reload
+        reloaded = FlipWatcher(
+            key_pool=pool, catalog=cat, torn_api=MultiItemTornApi(), storage_path=state_file
+        )
+        assert reloaded.pricelist_trader_id == 2982905
 
     asyncio.run(run())
