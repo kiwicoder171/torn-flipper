@@ -168,6 +168,13 @@ class TornFlipperBot(discord.Client):
         logger.info("Synced %d global command(s): %s", len(synced), [c.name for c in synced])
         if self.key_pool.active_count() > 0 and self.catalog.is_stale():
             await self.catalog.refresh()
+        if self.watcher.pricelist_trader_id:
+            loaded = await self.weav3r.get_pricelist(self.watcher.pricelist_trader_id)
+            logger.info(
+                "Preloaded Weav3r pricelist #%s: %d item(s).",
+                self.watcher.pricelist_trader_id,
+                len(loaded),
+            )
         if self.watcher.watching and self.watcher.alert_channel_id:
             self.watcher.start(self.watcher.alert_channel_id)
 
@@ -619,8 +626,18 @@ async def item_add(
         min_profit=max(0, min_profit),
     )
 
+    pl_item = None
+    if wi.max_price is None and bot.watcher.pricelist_trader_id:
+        pricelist = await bot.weav3r.get_pricelist(bot.watcher.pricelist_trader_id)
+        pl_item = pricelist.get(wi.item_id)
+
     if wi.max_price is not None:
         ceiling_text = f"Custom Max Buy: **${wi.max_price:,}**"
+    elif pl_item and pl_item.buy_price > 0:
+        ceiling_text = (
+            f"Pricelist Ceiling: **${pl_item.buy_price:,}** "
+            f"(Weav3r `#{bot.watcher.pricelist_trader_id}`)"
+        )
     elif mv > 0:
         target = int(mv * (1.0 - wi.min_profit_pct / 100.0))
         ceiling_text = f"Market Value: **${mv:,}** | Alert ceiling: **${target:,}** (`-{wi.min_profit_pct:.1f}%`)"
@@ -670,8 +687,9 @@ async def item_list(interaction: discord.Interaction) -> None:
         )
         return
 
+    await interaction.response.defer()
     pricelist = (
-        bot.weav3r.get_cached_pricelist(bot.watcher.pricelist_trader_id)
+        await bot.weav3r.get_pricelist(bot.watcher.pricelist_trader_id)
         if bot.watcher.pricelist_trader_id
         else {}
     )
@@ -701,7 +719,7 @@ async def item_list(interaction: discord.Interaction) -> None:
         description="\n".join(lines) + extra,
         color=discord.Color.blurple(),
     )
-    await interaction.response.send_message(embed=embed)
+    await interaction.followup.send(embed=embed)
 
 
 watch_group = app_commands.Group(name="watch", description="Control, preset, configure, or inspect the market watcher.")
