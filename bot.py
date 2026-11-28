@@ -51,6 +51,18 @@ def weav3r_pricelist_url(trader_id: int) -> str:
     return f"https://weav3r.dev/pricelist/{trader_id}"
 
 
+DEFAULT_PRICELIST_TRADER_ID = 2982905
+DEFAULT_PRICELIST_NAME = "Cloud's Bazaar Pricelist"
+
+
+def pricelist_label(trader_id: Optional[int]) -> str:
+    if not trader_id:
+        return "Off (Torn MV)"
+    if trader_id == DEFAULT_PRICELIST_TRADER_ID:
+        return f"{DEFAULT_PRICELIST_NAME} (#{trader_id})"
+    return f"Weav3r Pricelist (#{trader_id})"
+
+
 class DealActionView(discord.ui.View):
     """Persistent interactive buttons on deal alerts so faction members can mark listings snagged or gone."""
 
@@ -249,7 +261,7 @@ class TornFlipperBot(discord.Client):
             pl_total = pl_diff * deal.amount
             pl_sign = "+" if pl_diff >= 0 else "-"
             embed.add_field(
-                name=f"Pricelist Ceiling (#{self.watcher.pricelist_trader_id})",
+                name=pricelist_label(self.watcher.pricelist_trader_id),
                 value=(
                     f"**${deal.pricelist_price:,}**\n"
                     f"({pl_sign}${abs(pl_diff):,}/ea • {pl_sign}${abs(pl_total):,} total)"
@@ -635,8 +647,7 @@ async def item_add(
         ceiling_text = f"Custom Max Buy: **${wi.max_price:,}**"
     elif pl_item and pl_item.buy_price > 0:
         ceiling_text = (
-            f"Pricelist Ceiling: **${pl_item.buy_price:,}** "
-            f"(Weav3r `#{bot.watcher.pricelist_trader_id}`)"
+            f"{pricelist_label(bot.watcher.pricelist_trader_id)} Ceiling: **${pl_item.buy_price:,}**"
         )
     elif mv > 0:
         target = int(mv * (1.0 - wi.min_profit_pct / 100.0))
@@ -701,7 +712,7 @@ async def item_list(interaction: discord.Interaction) -> None:
         if wi.max_price is not None:
             target_str = f"Manual Max Buy `${wi.max_price:,}`"
         elif pl_item and pl_item.buy_price > 0:
-            target_str = f"Pricelist Ceiling `${pl_item.buy_price:,}` (`#{bot.watcher.pricelist_trader_id}`)"
+            target_str = f"{pricelist_label(bot.watcher.pricelist_trader_id)}: `${pl_item.buy_price:,}`"
         elif mv > 0:
             target = int(mv * (1.0 - wi.min_profit_pct / 100.0))
             target_str = f"MV `${mv:,}` | Ceiling `${target:,}` (`-{wi.min_profit_pct:.1f}%`)"
@@ -760,7 +771,7 @@ async def watch_stop(interaction: discord.Interaction) -> None:
     await interaction.response.send_message("🛑 **TornFlipper Watcher paused.** Any member can run `/watch start` to resume.")
 
 
-@watch_group.command(name="preset", description="Load starter presets (Plushies, Flowers, Drugs/Boosters, War Meds).")
+@watch_group.command(name="preset", description="Load starter presets synced to Cloud's Bazaar Pricelist (Weav3r).")
 @app_commands.choices(
     tier=[
         app_commands.Choice(name="Drugs & Boosters — Xanax, E-DVDs, FHCs, Energy Cans, DP (14 items)", value="drugs_boosters"),
@@ -788,16 +799,36 @@ async def watch_preset(interaction: discord.Interaction, tier: str) -> None:
         await interaction.response.send_message(f"ℹ️ No preset items found for `{tier}`.")
         return
 
+    await interaction.response.defer()
+    if not bot.watcher.pricelist_trader_id:
+        bot.watcher.update_config(pricelist_trader_id=DEFAULT_PRICELIST_TRADER_ID)
+
+    trader_id = bot.watcher.pricelist_trader_id
+    pricelist = await bot.weav3r.get_pricelist(trader_id) if trader_id else {}
+    matched_count = 0
+
     for entry in selected:
+        item_id = int(entry["id"])
+        on_pricelist = item_id in pricelist and pricelist[item_id].buy_price > 0
+        if on_pricelist:
+            matched_count += 1
         bot.watcher.add_item(
-            item_id=int(entry["id"]),
+            item_id=item_id,
             item_name=str(entry["name"]),
             min_profit_pct=float(entry.get("min_profit_pct", DEFAULT_MIN_PROFIT_PCT)),
-            min_profit=int(entry.get("min_profit", 0)),
+            max_price=None,
+            min_profit=0 if on_pricelist else int(entry.get("min_profit", 0)),
         )
 
-    await interaction.response.send_message(
-        f"⚡ Loaded **{len(selected)}** preset item(s) from `{tier}`. "
+    pl_link = weav3r_pricelist_url(trader_id) if trader_id else ""
+    pl_note = (
+        f" — referencing [**{pricelist_label(trader_id)}**]({pl_link}) "
+        f"(**{matched_count}/{len(selected)}** live ceilings synced)"
+        if trader_id
+        else ""
+    )
+    await interaction.followup.send(
+        f"⚡ Loaded **{len(selected)}** preset item(s) from `{tier}`{pl_note}.\n"
         f"Total watched items: **{len(bot.watcher.watched_items)}**."
     )
 
@@ -833,7 +864,7 @@ async def watch_status(interaction: discord.Interaction) -> None:
     )
     embed.add_field(name="High-Value Routing", value=hv_text, inline=True)
     pl_text = (
-        f"🟢 [Trader #{bot.watcher.pricelist_trader_id}]({weav3r_pricelist_url(bot.watcher.pricelist_trader_id)})"
+        f"🟢 [{pricelist_label(bot.watcher.pricelist_trader_id)}]({weav3r_pricelist_url(bot.watcher.pricelist_trader_id)})"
         if bot.watcher.pricelist_trader_id
         else "Off (Torn MV)"
     )
@@ -927,7 +958,7 @@ async def watch_config(
     )
     bz_str = "🟢 Enabled" if bot.watcher.scan_bazaars else "⚪ Floor Only"
     pl_str = (
-        f"🟢 [Trader #{bot.watcher.pricelist_trader_id}]({weav3r_pricelist_url(bot.watcher.pricelist_trader_id)}){pl_loaded_note}"
+        f"🟢 [{pricelist_label(bot.watcher.pricelist_trader_id)}]({weav3r_pricelist_url(bot.watcher.pricelist_trader_id)}){pl_loaded_note}"
         if bot.watcher.pricelist_trader_id
         else "Off (Torn MV)"
     )
