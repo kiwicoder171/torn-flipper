@@ -541,3 +541,51 @@ def test_watcher_weav3r_pricelist_ceiling_priority_and_fallback(tmp_path):
         assert reloaded.pricelist_trader_id == 2982905
 
     asyncio.run(run())
+
+
+def test_watcher_anti_flood_blocks_zero_profit_and_caps_per_item():
+    async def run():
+        pool = KeyPool()
+        pool.set_key(1, "Alice", 11, "KEY_1", max_rpm=35)
+        cat = ItemCatalog()
+        cat.seed_items([TornItem(item_id=66, name="Morphine", market_value=16720)])
+
+        torn_api = FakeTornApi(payload={"itemmarket": {"listings": []}})
+        weav3r = FakeWeav3r(
+            Weav3rItemSummary(66, "Morphine", lowest_price=15000, bazaar_average=15500, market_price=16720),
+            bz_payload={
+                "item_id": 66,
+                "item_name": "Morphine",
+                "market_price": 16720,
+                "listings": [
+                    # $0 profit (price == buyPrice) -> blocked
+                    {"player_id": 1, "player_name": "ZeroProfit", "quantity": 100, "price": 15886},
+                    # Tiny $886 profit (< min_profit 10,000) -> blocked
+                    {"player_id": 2, "player_name": "TinyStack", "quantity": 1, "price": 15000},
+                    # 4 genuinely profitable stacks -> capped to top 2 cheapest
+                    {"player_id": 3, "player_name": "SellerA", "quantity": 20, "price": 14500},
+                    {"player_id": 4, "player_name": "SellerB", "quantity": 20, "price": 14600},
+                    {"player_id": 5, "player_name": "SellerC", "quantity": 20, "price": 14700},
+                    {"player_id": 6, "player_name": "SellerD", "quantity": 20, "price": 14800},
+                ],
+            },
+            pricelist={66: Weav3rPricelistItem(item_id=66, name="Morphine", buy_price=15886)},
+        )
+        watcher = FlipWatcher(
+            key_pool=pool,
+            catalog=cat,
+            torn_api=torn_api,
+            weav3r=weav3r,
+            max_deals_per_item=2,
+        )
+        watcher.update_config(scan_bazaars=True, pricelist_trader_id=2982905)
+        watcher.add_item(66, "Morphine", min_profit_pct=4.0, min_profit=10000)
+
+        first = await watcher.scan_once()
+        assert [d.listed_price for d in first] == [14500, 14600]
+
+        # Next scan must NOT drip-feed SellerC and SellerD
+        second = await watcher.scan_once()
+        assert second == []
+
+    asyncio.run(run())

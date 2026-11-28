@@ -817,7 +817,7 @@ async def watch_preset(interaction: discord.Interaction, tier: str) -> None:
             item_name=str(entry["name"]),
             min_profit_pct=float(entry.get("min_profit_pct", DEFAULT_MIN_PROFIT_PCT)),
             max_price=None,
-            min_profit=0 if on_pricelist else int(entry.get("min_profit", 0)),
+            min_profit=int(entry.get("min_profit", 0)),
         )
 
     pl_link = weav3r_pricelist_url(trader_id) if trader_id else ""

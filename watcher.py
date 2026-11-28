@@ -91,6 +91,7 @@ class FlipWatcher:
         storage_path: Optional[Path] = None,
         scan_interval: float = 3.0,
         dedup_ttl: float = 600.0,
+        max_deals_per_item: int = 2,
         on_deal: Optional[Callable[[FlipDeal], Awaitable[None]]] = None,
         on_notice: Optional[Callable[[str], Awaitable[None]]] = None,
     ):
@@ -101,6 +102,7 @@ class FlipWatcher:
         self.storage_path = storage_path
         self.scan_interval = scan_interval
         self.dedup_cache = TTLCache(ttl_seconds=dedup_ttl)
+        self.max_deals_per_item = max(1, int(max_deals_per_item))
         self.on_deal = on_deal
         self.on_notice = on_notice
 
@@ -319,6 +321,8 @@ class FlipWatcher:
                             )
                         )
 
+            deals.sort(key=lambda d: (d.listed_price, -d.amount))
+            sent_for_item = 0
             for deal in deals:
                 if deal.origin == "bazaar":
                     dedup_key = f"bazaar:{deal.item_id}:{deal.seller_id or 0}:{deal.listed_price}"
@@ -326,6 +330,9 @@ class FlipWatcher:
                     dedup_key = f"itemmarket:{deal.item_id}:{deal.listed_price}"
 
                 if self.dedup_cache.seen_recently(dedup_key, refresh=True):
+                    continue
+                if sent_for_item >= self.max_deals_per_item:
+                    self.dedup_cache.mark(dedup_key)
                     continue
                 if self.on_deal:
                     try:
@@ -335,6 +342,7 @@ class FlipWatcher:
                         continue
                 self.dedup_cache.mark(dedup_key)
                 found_deals.append(deal)
+                sent_for_item += 1
                 self.deals_found_count += 1
 
         if found_deals:

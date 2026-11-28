@@ -127,12 +127,19 @@ def evaluate_flip_listings(
     deals: list[FlipDeal] = []
     imarket_fee_per_unit = int(reference_price * ITEM_MARKET_FEE_RATE)
 
+    using_pricelist_ceiling = (
+        pricelist_price is not None and pricelist_price > 0 and max_price == pricelist_price
+    )
+
     for listing in listings:
         price = int(listing.get("price") or 0)
         amount = int(listing.get("amount") or 0)
         if price <= 0 or amount <= 0:
             continue
-        if price > target_price:
+        if using_pricelist_ceiling:
+            if price >= target_price:
+                continue
+        elif price > target_price:
             continue
 
         bazaar_profit_per_unit = reference_price - price
@@ -140,7 +147,10 @@ def evaluate_flip_listings(
             continue
 
         bazaar_total_profit = bazaar_profit_per_unit * amount
-        if min_profit > 0 and bazaar_total_profit < min_profit:
+        profit_check_total = (
+            (pricelist_price - price) * amount if using_pricelist_ceiling else bazaar_total_profit
+        )
+        if min_profit > 0 and profit_check_total < min_profit:
             continue
 
         imarket_profit_per_unit = (reference_price - imarket_fee_per_unit) - price
@@ -224,6 +234,10 @@ def evaluate_bazaar_listings(
     imarket_fee_per_unit = int(reference_price * ITEM_MARKET_FEE_RATE)
     deals: list[FlipDeal] = []
 
+    using_pricelist_ceiling = (
+        pricelist_price is not None and pricelist_price > 0 and max_price == pricelist_price
+    )
+
     for listing in listings:
         price = int(listing.get("price") or 0)
         amount = int(listing.get("quantity") or 0)
@@ -231,7 +245,10 @@ def evaluate_bazaar_listings(
         player_name = str(listing.get("player_name") or f"Player [{player_id}]")
         if price <= 0 or amount <= 0 or player_id <= 0:
             continue
-        if price > target_price:
+        if using_pricelist_ceiling:
+            if price >= target_price:
+                continue
+        elif price > target_price:
             continue
 
         bazaar_profit_per_unit = reference_price - price
@@ -239,7 +256,10 @@ def evaluate_bazaar_listings(
             continue
 
         bazaar_total_profit = bazaar_profit_per_unit * amount
-        if min_profit > 0 and bazaar_total_profit < min_profit:
+        profit_check_total = (
+            (pricelist_price - price) * amount if using_pricelist_ceiling else bazaar_total_profit
+        )
+        if min_profit > 0 and profit_check_total < min_profit:
             continue
 
         imarket_profit_per_unit = (reference_price - imarket_fee_per_unit) - price
