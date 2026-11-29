@@ -43,12 +43,16 @@ class TornApiClient:
         if not self._external_session and self._session and not self._session.closed:
             await self._session.close()
 
+    @staticmethod
+    def _auth_headers(api_key: str) -> dict[str, str]:
+        return {"Authorization": f"ApiKey {api_key}"}
+
     async def verify_key(self, api_key: str) -> tuple[bool, str, Optional[dict[str, Any]]]:
         """Verify an API key directly (single call) and return (ok, message, profile)."""
-        url = f"{self.BASE_URL}/user/?selections=basic&key={api_key}"
+        url = f"{self.BASE_URL}/user/?selections=basic"
         session = await self.get_session()
         try:
-            async with session.get(url) as resp:
+            async with session.get(url, headers=self._auth_headers(api_key)) as resp:
                 data = await resp.json()
                 if "error" in data:
                     err = data["error"]
@@ -63,9 +67,10 @@ class TornApiClient:
     async def _get_with_key(self, url: str, key_entry: KeyEntry) -> dict[str, Any]:
         """Execute a Torn API v2 GET request with 429/Error-5 throttling and invalid-key auto-pause."""
         session = await self.get_session()
+        headers = self._auth_headers(key_entry.api_key)
 
         for attempt in range(2):
-            async with session.get(url) as resp:
+            async with session.get(url, headers=headers) as resp:
                 if resp.status == 429:
                     self._throttle_key(key_entry, "HTTP 429")
                     await asyncio.sleep(15.0 * (attempt + 1))
@@ -96,12 +101,12 @@ class TornApiClient:
 
     async def fetch_item_market(self, item_id: int, key_entry: KeyEntry) -> dict[str, Any]:
         """Fetch active Item Market listings for `item_id` using the provided KeyEntry."""
-        url = f"{self.BASE_URL}/market/{item_id}/itemmarket?key={key_entry.api_key}"
+        url = f"{self.BASE_URL}/market/{item_id}/itemmarket"
         return await self._get_with_key(url, key_entry)
 
     async def fetch_item_catalog(self, key_entry: KeyEntry) -> dict[str, Any]:
         """Fetch Torn's full item catalog (/v2/torn/items) using the provided KeyEntry."""
-        url = f"{self.BASE_URL}/torn/items?key={key_entry.api_key}"
+        url = f"{self.BASE_URL}/torn/items"
         return await self._get_with_key(url, key_entry)
 
     @staticmethod
